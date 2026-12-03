@@ -14,6 +14,8 @@ AI coding agents should follow **[AGENTS.md](AGENTS.md)** for conventions when a
   - Instance Principals (when running on an OCI compute instance)
   - Delegation Token (OCI Cloud Shell, auto-detected)
 - Tenancy name, home region and subscribed regions discovery
+- Run inventory scripts across config profiles with `-cp all`, once per unique tenancy and user
+- Resource Search for supported resource discovery, followed by service get APIs for live details
 - Full compartment tree in a single API call, with human-readable paths such as `/root/prod/network`
 - Compartment lookup by OCID, name or full path (`-c` option)
 - Region override (`-rg` option)
@@ -99,7 +101,7 @@ python application.py [options]
 
 | Option | Description |
 | --- | --- |
-| `-cp PROFILE` | Config profile inside `~/.oci/config` (default: `DEFAULT`) |
+| `-cp PROFILE` | Config profile inside `~/.oci/config` (default: `DEFAULT`); inventory scripts also accept `all` for unique tenancy + user pairs |
 | `-ip` | Use Instance Principals for authentication |
 | `-dt` | Use Delegation Token for authentication (Cloud Shell) |
 | `-st` | Use Session (security token) authentication with an existing session profile; combine with `-cp` to pick it |
@@ -108,6 +110,30 @@ python application.py [options]
 | `-c COMPARTMENT` | Work in a specific compartment. Accepts an OCID, a name or a full path such as `/root/prod` |
 | `-log [FILE]` | Also write all output to a log file (default file name: `log.txt`) |
 | `-h` | Show help |
+
+Use `-cp all` with the starter or inventory examples to run profiles sequentially.
+Profiles sharing the same tenancy **and** user run once; different users in the
+same tenancy run separately. API-key profiles take precedence over session aliases.
+Session profiles use the token subject as the user identity and authenticate with
+their existing token. `-cp all -st` selects only session profiles. A failed profile
+does not stop the remaining runs, and any failed or unreadable profile gives the
+batch a nonzero exit status.
+
+Results appear in one combined listing, with a **Tenancy name** column on every
+row. CSV/Excel exports also combine the profiles into the requested filenames;
+`-log` writes one combined log. Reports with multiple sections keep those sections
+(for example, VCN networks and IP addresses), each combined across tenancies.
+Region, compartment and script-specific filters apply to each profile.
+Config discovery follows the SDK order: `~/.oci/config`, then
+`OCI_CONFIG_FILE` if the default is missing, then `~/.oraclebmc/config`.
+Batch mode cannot be combined with Instance Principals, delegation tokens, Cloud
+Shell or interactive login. ESXi provisioning and IMDS `-disable` require a single
+profile.
+
+```bash
+python examples/networking/list_all_vcn.py -cp all
+python examples/compute/list_compute_instances.py -cp all -csv inventory
+```
 
 Example run:
 
@@ -152,7 +178,8 @@ To work across all subscribed regions, loop over `regions` and set `config["regi
 
 | Function | Description |
 | --- | --- |
-| `input_command_line(help=False, export_options=False, min_age_option=False, disable_imds_v1_option=False)` | Parses standard options (`-cp`, `-ip`, `-dt`, `-st`, `-i/--interactive`, `-rg`, `-c`, `-log`) and optional `-csv`/`-excel`, `-minage`, `-disable`. Auto-detects Cloud Shell and session auth. Returns an `argparse.Namespace`. |
+| `input_command_line(..., multi_profile_option=False)` | Parses the standard CLI and optional export/service flags. Set `multi_profile_option=True` to enable `-cp all` for inventory scripts: it runs isolated child processes and exits with the batch status. A single-profile call returns an `argparse.Namespace`. |
+| `submit_profile_report(cmd, tenancy_name, tables, errors=None)` | In a batch child, sends typed rows and table schemas to the parent for a combined listing/export with tenancy names. Returns `True` in a batch child (return from `main()`), or `False` for normal single-profile output. |
 | `resolve_export_paths(cmd, csv_default, xlsx_default)` | After `export_options=True`, applies script default filenames when `-csv`/`-excel` are used without a path. |
 | `write_excel_export_file(path, export_columns, rows, ...)` | Writes `.xlsx` via openpyxl; pass `int_columns` / `float_columns` so values like OCPUs and Days are numeric in Excel. |
 | `create_signer(config_profile, is_instance_principals, is_delegation_token, is_security_token=False, interactive=False, region="")` | Builds the OCI `config` dict and `signer` for the selected authentication method. For session auth it verifies the token has not expired and fills `config["user"]` from the token; with `interactive=True` it first calls `ensure_interactive_session`. Exits with a message on failure. |
@@ -162,6 +189,11 @@ To work across all subscribed regions, loop over `regions` and set `config["regi
 | `check_oci_version(min_version)` | Exits with an upgrade hint if the installed OCI SDK is older than `min_version`. |
 
 ### Tenancy and regions
+
+Inventory examples prefer [OCI Resource Search](https://docs.oracle.com/en-us/iaas/Content/Search/Concepts/queryoverview.htm)
+for discovery. Search indexing can lag behind changes; live get APIs provide the
+report details. Service lists remain for relationships such as attachments and IPs
+within a subnet, identity-domain users, Audit events, and unsupported resource types.
 
 | Function | Description |
 | --- | --- |
@@ -178,6 +210,8 @@ To work across all subscribed regions, loop over `regions` and set `config["regi
 | `GetCompartments(identity, root_id, subtree=False)` | Low-level: lists the child compartments of `root_id` (all pages). `subtree=True` is only valid for the tenancy OCID. Retries on HTTP 429. |
 | `GetCompartmentFullPath(compartments, ocid)` | Resolves a compartment OCID to its full path using the list from `GetFullCompartments`. Returns `None` if not found. |
 | `FindCompartment(compartments, value)` | Finds a compartment by OCID, full path or name. Returns an `OCICompartments` or `None`. |
+| `search_region_resources(config, signer, region, resource_type, compartment_ids=None, retry_strategy=...)` | Returns paginated, deduplicated Search summaries in the selected scope. |
+| `search_resource_details(config, signer, region, resource_type, fetch_details, compartment_ids=None, retry_strategy=...)` | Discovers with Search, fetches live details sequentially, and returns `(resources, errors)`. |
 
 ### Tags / owner (defined tags)
 

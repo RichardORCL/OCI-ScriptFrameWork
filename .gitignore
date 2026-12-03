@@ -37,3 +37,6 @@ Thumbs.db
 
 # Private scripts (not published)
 examples/blockvolume/delete_unattached_volumes.py
+
+# Local test scripts (not published)
+/tests/

@@ -1,8 +1,13 @@
 """
 List OCI Load Balancer (LBaaS) load balancers and TLS cipher configuration per listener.
 
-Uses the Load Balancing service API (oci.load_balancer). Network Load Balancers are
-not included; they do not expose the same SSL cipher suite model.
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
+Uses Resource Search for discovery and get_load_balancer for listeners/cipher suites.
+Minimum IAM: inspect compartments and read load-balancers in the scanned scope.
+Network Load Balancers are not included; they do not expose the same SSL cipher suite model.
 
 For each HTTPS/SSL listener, reports the cipher suite name, enabled TLS protocol versions,
 and the cipher list (custom suites from the load balancer, or Oracle predefined suites
@@ -14,6 +19,7 @@ One thread per region; progress updates per completed compartment
 (compartments x regions = 100%).
 
 Usage (from repository root):
+    python examples/networking/list_load_balancer_tls_ciphers.py -cp all                 # unique tenancy + user profiles
     python examples/networking/list_load_balancer_tls_ciphers.py
     python examples/networking/list_load_balancer_tls_ciphers.py -rg eu-frankfurt-1
     python examples/networking/list_load_balancer_tls_ciphers.py -c /root/prod -log lb_tls.txt
@@ -28,7 +34,6 @@ import os
 import re
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 
@@ -42,6 +47,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_resource_details,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -80,8 +87,6 @@ EXPORT_COLUMNS = [
     ("load_balancer_id", "Load balancer OCID"),
 ]
 
-_region_throttle_active = {}
-_region_throttle_lock = threading.Lock()
 
 THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
     max_attempts_check=True,
@@ -93,9 +98,6 @@ THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
 ).add_service_error_check(
     service_error_retry_config=oci.retry.retry_checkers.RETRYABLE_STATUSES_AND_CODES,
 ).get_retry_strategy()
-
-MANUAL_429_MAX_ATTEMPTS = 12
-MANUAL_429_BASE_SLEEP = 8
 
 
 class ScanProgress:
@@ -117,47 +119,8 @@ class ScanProgress:
             )
 
 
-def mark_region_throttled(region):
-    with _region_throttle_lock:
-        _region_throttle_active[region] = True
-
-
-def retry_strategy_for_region(region):
-    with _region_throttle_lock:
-        if _region_throttle_active.get(region):
-            return THROTTLE_RETRY_STRATEGY
-    return oci.retry.DEFAULT_RETRY_STRATEGY
-
-
 def region_worker_count(regions):
     return max(1, len(regions))
-
-
-def call_with_manual_429_retry(operation, region):
-    last_error = None
-    for attempt in range(MANUAL_429_MAX_ATTEMPTS):
-        try:
-            strategy = retry_strategy_for_region(region)
-            return operation(strategy)
-        except oci.exceptions.ServiceError as e:
-            last_error = e
-            if e.status == 429:
-                mark_region_throttled(region)
-                if attempt < MANUAL_429_MAX_ATTEMPTS - 1:
-                    time.sleep(min(120, MANUAL_429_BASE_SLEEP * (2 ** attempt)))
-                    continue
-            raise
-    if last_error:
-        raise last_error
-
-
-def paginate(region, list_func, **kwargs):
-    def _call(strategy):
-        return oci.pagination.list_call_get_all_results(
-            list_func, retry_strategy=strategy, **kwargs
-        ).data
-
-    return call_with_manual_429_retry(_call, region)
 
 
 @lru_cache(maxsize=1)
@@ -290,70 +253,23 @@ def rows_for_load_balancer(region, compartment_path, load_balancer, config, conf
     return rows
 
 
-def get_load_balancer_details(client, load_balancer_id, region):
-    def _call(strategy):
-        return client.get_load_balancer(
-            load_balancer_id, retry_strategy=strategy
-        ).data
-
-    return call_with_manual_429_retry(_call, region)
-
-
-def scan_compartment(region, lb_client, compartment_id, compartment_path, config, config_profile):
-    rows = []
-    errors = []
-
-    try:
-        summaries = paginate(
-            region, lb_client.list_load_balancers, compartment_id=compartment_id
-        )
-    except oci.exceptions.ServiceError as e:
-        if e.status in (403, 404):
-            return rows, errors
-        return rows, [(compartment_path, "list load balancers: {}".format(e.message))]
-
-    for summary in summaries:
-        if summary.lifecycle_state in ("DELETED", "DELETING"):
-            continue
-        try:
-            lb = get_load_balancer_details(lb_client, summary.id, region)
-        except oci.exceptions.ServiceError as e:
-            if e.status not in (403, 404):
-                label = summary.display_name or summary.id
-                errors.append((compartment_path, "{}: {}".format(label, e.message)))
-            continue
-
-        rows.extend(
-            rows_for_load_balancer(region, compartment_path, lb, config, config_profile)
-        )
-
-    return rows, errors
-
-
-def scan_region(
-    config, signer, region, compartments_to_check, config_profile, progress
-):
+def scan_region(config, signer, region, compartments_to_check, config_profile, progress):
     regional_config = dict(config)
     regional_config["region"] = region
-    lb_client = oci.load_balancer.LoadBalancerClient(regional_config, signer=signer)
-
+    client = oci.load_balancer.LoadBalancerClient(regional_config, signer=signer)
+    paths = {comp.details.id: comp.fullpath for comp in compartments_to_check}
+    load_balancers, errors = search_resource_details(
+        config, signer, region, "loadbalancer",
+        lambda hit, strategy: client.get_load_balancer(hit.identifier, retry_strategy=strategy).data,
+        compartment_ids=paths, retry_strategy=THROTTLE_RETRY_STRATEGY,
+    )
     rows = []
-    errors = []
+    for load_balancer in load_balancers:
+        rows.extend(rows_for_load_balancer(
+            region, paths[load_balancer.compartment_id], load_balancer, config, config_profile))
     for comp in compartments_to_check:
-        comp_rows, comp_errors = scan_compartment(
-            region,
-            lb_client,
-            comp.details.id,
-            comp.fullpath,
-            config,
-            config_profile,
-        )
-        rows.extend(comp_rows)
-        for path, message in comp_errors:
-            errors.append((path, message))
         progress.compartment_finished(region, comp.fullpath)
-
-    return region, rows, errors
+    return region, rows, [(paths.get(scope, scope), message) for scope, message in errors]
 
 
 def compartments_to_scan(all_compartments, selected_compartment_id):
@@ -405,7 +321,7 @@ def write_excel_export(path, rows):
 
 
 def parse_cmd():
-    cmd = input_command_line(export_options=True)
+    cmd = input_command_line(export_options=True, multi_profile_option=True)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
     return cmd
 
@@ -490,6 +406,12 @@ def main():
         print("")
 
         sorted_rows = _sorted_rows(all_rows)
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'LB TLS ciphers', "export_columns": EXPORT_COLUMNS, "rows": sorted_rows,
+            "display_keys": ['region', 'compartment_path', 'lb_name', 'listener', 'port', 'protocol', 'cipher_suite', 'ciphers'],
+            "int_columns": EXCEL_INT_COLUMNS,
+        }], errors=region_errors):
+            return
         header = "{:<18} {:<24} {:<22} {:<14} {:>5} {:<8} {:<28} {:<22}".format(
             "Region",
             "Compartment",

@@ -1,6 +1,10 @@
 """
 List all IP addresses in use in one OCI Virtual Cloud Network (VCN).
 
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
 The VCN is selected with -vcn, either by OCID or by display name:
   * OCID: the VCN is looked up directly (in -rg, or in each subscribed region until found).
   * Name: the display name is looked up with OCI Resource Search (one structured query
@@ -32,6 +36,7 @@ Minimum IAM (read only), for example:
     Allow group <group> to read instance-family in tenancy
 
 Usage (from repository root):
+    python examples/networking/list_vcn_ip_addresses.py -cp all -vcn my-vcn
     python examples/networking/list_vcn_ip_addresses.py -vcn ocid1.vcn.oc1.eu-frankfurt-1.aaaa...
     python examples/networking/list_vcn_ip_addresses.py -vcn my-vcn
     python examples/networking/list_vcn_ip_addresses.py -vcn my-vcn -c /root/prod -rg eu-frankfurt-1
@@ -65,6 +70,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_resource_details,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -305,60 +312,20 @@ def find_vcns_by_name(config, signer, name, regions, compartments=None):
 ##########################################################################
 # Collect VCN resources
 ##########################################################################
-def _scan_compartment_for_vcn(region, client, compartment, vcn_id):
-    """Return (subnets, vlans, nat_gateways, errors) of the VCN in one compartment."""
-    errors = []
-    subnets = []
-    vlans = []
-    nat_gateways = []
-    try:
-        subnets = paginate(
-            region, client.list_subnets, compartment_id=compartment.details.id, vcn_id=vcn_id
+def collect_subnets_and_gateways(config, signer, region, client, compartments, vcn_id):
+    paths = {comp.details.id: comp.fullpath for comp in compartments}
+    groups, errors = [], []
+    for resource_type, getter in (("subnet", client.get_subnet),
+                                  ("vlan", client.get_vlan),
+                                  ("natgateway", client.get_nat_gateway)):
+        resources, discovery_errors = search_resource_details(
+            config, signer, region, resource_type,
+            lambda hit, strategy: getter(hit.identifier, retry_strategy=strategy).data,
+            compartment_ids=paths, retry_strategy=THROTTLE_RETRY_STRATEGY,
         )
-    except oci.exceptions.ServiceError as e:
-        if e.status not in (403, 404):
-            errors.append((compartment.fullpath, "list subnets: {}".format(e.message)))
-    try:
-        vlans = paginate(
-            region, client.list_vlans, compartment_id=compartment.details.id, vcn_id=vcn_id
-        )
-    except oci.exceptions.ServiceError as e:
-        if e.status not in (403, 404):
-            errors.append((compartment.fullpath, "list VLANs: {}".format(e.message)))
-    try:
-        nat_gateways = paginate(
-            region, client.list_nat_gateways, compartment_id=compartment.details.id, vcn_id=vcn_id
-        )
-    except oci.exceptions.ServiceError as e:
-        if e.status not in (403, 404):
-            errors.append((compartment.fullpath, "list NAT gateways: {}".format(e.message)))
-    subnets = [s for s in subnets if s.lifecycle_state not in ("TERMINATED", "TERMINATING")]
-    vlans = [v for v in vlans if v.lifecycle_state not in ("TERMINATED", "TERMINATING")]
-    nat_gateways = [n for n in nat_gateways if n.lifecycle_state not in ("TERMINATED", "TERMINATING")]
-    return subnets, vlans, nat_gateways, errors
-
-
-def collect_subnets_and_gateways(region, client, compartments, vcn_id):
-    subnets = []
-    vlans = []
-    nat_gateways = []
-    errors = []
-    progress = ScanProgress(len(compartments), "Compartments")
-    with ThreadPoolExecutor(max_workers=REGION_WORKERS) as executor:
-        futures = {
-            executor.submit(_scan_compartment_for_vcn, region, client, comp, vcn_id): comp
-            for comp in compartments
-        }
-        for future in as_completed(futures):
-            comp = futures[future]
-            comp_subnets, comp_vlans, comp_nats, comp_errors = future.result()
-            subnets.extend(comp_subnets)
-            vlans.extend(comp_vlans)
-            nat_gateways.extend(comp_nats)
-            errors.extend(comp_errors)
-            progress.step(comp.fullpath)
-    progress.finish()
-    return subnets, vlans, nat_gateways, errors
+        groups.append([resource for resource in resources if resource.vcn_id == vcn_id])
+        errors.extend((paths.get(scope, scope), message) for scope, message in discovery_errors)
+    return groups[0], groups[1], groups[2], errors
 
 
 def _is_vlan(network):
@@ -446,7 +413,7 @@ def collect_ip_rows(config, signer, region, vcn, compartments, errors):
 
     print("Searching subnets, VLANs and gateways of the VCN in {} compartments...".format(len(compartments)))
     subnets, vlans, nat_gateways, scan_errors = collect_subnets_and_gateways(
-        region, net_client, compartments, vcn.id
+        config, signer, region, net_client, compartments, vcn.id
     )
     errors.extend(scan_errors)
     networks = list(subnets) + list(vlans)
@@ -792,7 +759,7 @@ def print_ip_table(rows):
 # Main
 ##########################################################################
 def parse_cmd():
-    cmd = input_command_line(export_options=True, vcn_option=True)
+    cmd = input_command_line(export_options=True, vcn_option=True, multi_profile_option=True)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
     return cmd
 
@@ -888,6 +855,16 @@ def main():
 
         print("")
         network_rows = build_network_rows(region, vcn, networks, rows, compartments)
+        if submit_profile_report(cmd, tenant_name, [
+            {"title": "Subnets and VLANs", "export_columns": NETWORK_EXPORT_COLUMNS,
+             "rows": network_rows, "int_columns": NETWORK_INT_COLUMNS, "csv_suffix": "_segments",
+             "display_keys": ["region", "vcn_name", "name", "cidr", "access", "ips_listed"]},
+            {"title": "IP addresses", "export_columns": EXPORT_COLUMNS,
+             "rows": rows, "int_columns": ["vlan_tag"], "csv_suffix": "_ips",
+             "display_keys": ["region", "vcn_name", "subnet_name", "ip_address", "ip_type",
+                              "public_ip", "public_ip_lifetime", "hostname", "attached_to"]},
+        ], errors=errors):
+            return
         print_subnet_summary(network_rows)
         print("")
         print_ip_table(rows)

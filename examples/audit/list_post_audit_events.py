@@ -10,6 +10,7 @@ Default time window: rolling last 24 hours (UTC). Override with -hours N.
 IAM: read audit-events in the compartment(s) queried (tenancy root for full tenancy view).
 
 Usage (from repository root):
+    python examples/audit/list_post_audit_events.py -cp all                 # unique tenancy + user profiles
     python examples/audit/list_post_audit_events.py
     python examples/audit/list_post_audit_events.py -rg eu-frankfurt-1
     python examples/audit/list_post_audit_events.py -hours 48
@@ -38,6 +39,7 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -291,7 +293,7 @@ def parse_cmd():
         filtered.append(arg)
         i += 1
     sys.argv = [sys.argv[0]] + filtered
-    cmd = input_command_line(export_options=True)
+    cmd = input_command_line(export_options=True, multi_profile_option=True)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
     cmd.audit_hours = hours
     return cmd
@@ -381,6 +383,11 @@ def main():
         print("")
 
         sorted_rows = _sorted_rows(all_rows)
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'POST audit events', "export_columns": EXPORT_COLUMNS, "rows": sorted_rows,
+            "display_keys": ['region', 'event_time', 'event_name', 'compartment', 'principal', 'response_status'],
+        }], errors=region_errors):
+            return
         header = "{:<16} {:<22} {:<28} {:<24} {:<24} {:>6}".format(
             "Region",
             "Event time (UTC)",

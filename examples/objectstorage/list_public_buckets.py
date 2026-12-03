@@ -1,6 +1,10 @@
 """
 List Object Storage buckets that allow public access (not NoPublicAccess).
 
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
 For each bucket in each compartment and region, calls GetBucket and keeps rows where
 publicAccessType is ObjectRead or ObjectReadWithoutList.
 
@@ -11,6 +15,7 @@ One thread per region; progress updates per completed compartment
 (compartments x regions = 100%).
 
 Usage (from repository root):
+    python examples/objectstorage/list_public_buckets.py -cp all                 # unique tenancy + user profiles
     python examples/objectstorage/list_public_buckets.py
     python examples/objectstorage/list_public_buckets.py -rg eu-frankfurt-1
     python examples/objectstorage/list_public_buckets.py -c /root/prod -log public_buckets.txt
@@ -24,7 +29,6 @@ import csv
 import os
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -38,6 +42,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_resource_details,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -77,8 +83,6 @@ EXPORT_COLUMNS = [
     ("bucket_id", "Bucket OCID"),
 ]
 
-_region_throttle_active = {}
-_region_throttle_lock = threading.Lock()
 
 THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
     max_attempts_check=True,
@@ -90,9 +94,6 @@ THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
 ).add_service_error_check(
     service_error_retry_config=oci.retry.retry_checkers.RETRYABLE_STATUSES_AND_CODES,
 ).get_retry_strategy()
-
-MANUAL_429_MAX_ATTEMPTS = 12
-MANUAL_429_BASE_SLEEP = 8
 
 
 class ScanProgress:
@@ -129,47 +130,8 @@ class ScanProgress:
             )
 
 
-def mark_region_throttled(region):
-    with _region_throttle_lock:
-        _region_throttle_active[region] = True
-
-
-def retry_strategy_for_region(region):
-    with _region_throttle_lock:
-        if _region_throttle_active.get(region):
-            return THROTTLE_RETRY_STRATEGY
-    return oci.retry.DEFAULT_RETRY_STRATEGY
-
-
 def region_worker_count(regions):
     return max(1, len(regions))
-
-
-def call_with_manual_429_retry(operation, region):
-    last_error = None
-    for attempt in range(MANUAL_429_MAX_ATTEMPTS):
-        try:
-            strategy = retry_strategy_for_region(region)
-            return operation(strategy)
-        except oci.exceptions.ServiceError as e:
-            last_error = e
-            if e.status == 429:
-                mark_region_throttled(region)
-                if attempt < MANUAL_429_MAX_ATTEMPTS - 1:
-                    time.sleep(min(120, MANUAL_429_BASE_SLEEP * (2 ** attempt)))
-                    continue
-            raise
-    if last_error:
-        raise last_error
-
-
-def paginate(region, list_func, **kwargs):
-    def _call(strategy):
-        return oci.pagination.list_call_get_all_results(
-            list_func, retry_strategy=strategy, **kwargs
-        ).data
-
-    return call_with_manual_429_retry(_call, region)
 
 
 def is_public_access_type(public_access_type):
@@ -212,105 +174,37 @@ def compartments_to_scan(all_compartments, selected_compartment_id):
     ]
 
 
-def get_bucket_details(object_storage, namespace, bucket_name, region):
-    def _call(strategy):
-        return object_storage.get_bucket(
-            namespace,
-            bucket_name,
-            retry_strategy=strategy,
-        ).data
-
-    return call_with_manual_429_retry(_call, region)
-
-
-def scan_compartment(
-    region,
-    object_storage,
-    namespace,
-    compartment_id,
-    compartment_path,
-    config,
-    config_profile,
-):
-    rows = []
-    errors = []
-
-    try:
-        summaries = paginate(
-            region,
-            object_storage.list_buckets,
-            namespace_name=namespace,
-            compartment_id=compartment_id,
-        )
-    except oci.exceptions.ServiceError as e:
-        if e.status in (403, 404):
-            return rows, errors
-        return rows, [(compartment_path, "list buckets: {}".format(e.message))]
-
-    for summary in summaries:
-        name = summary.name
-        if not name:
-            continue
-        try:
-            bucket = get_bucket_details(object_storage, namespace, name, region)
-        except oci.exceptions.ServiceError as e:
-            if e.status not in (403, 404):
-                errors.append((compartment_path, "{}: {}".format(name, e.message)))
-            continue
-
-        if not is_public_access_type(bucket.public_access_type):
-            continue
-
-        owner_info = get_owner(
-            bucket.defined_tags, config=config, config_profile=config_profile
-        )
-        rows.append(
-            {
-                "region": region,
-                "compartment_path": compartment_path,
-                "name": name,
-                "public_access": public_access_label(bucket.public_access_type),
-                "namespace": bucket.namespace or namespace,
-                "age": format_age_days(getattr(bucket, "time_created", None)),
-                "owner": owner_info.get("owner") or "-",
-                "bucket_id": bucket.id or "-",
-            }
-        )
-
-    return rows, errors
-
-
-def scan_region(
-    config,
-    signer,
-    namespace,
-    region,
-    compartments_to_check,
-    config_profile,
-    progress,
-):
+def scan_region(config, signer, namespace, region, compartments_to_check, config_profile, progress):
     regional_config = dict(config)
     regional_config["region"] = region
-    object_storage = oci.object_storage.ObjectStorageClient(regional_config, signer=signer)
+    client = oci.object_storage.ObjectStorageClient(regional_config, signer=signer)
+    paths = {comp.details.id: comp.fullpath for comp in compartments_to_check}
 
+    def fetch_bucket(hit, strategy):
+        # For bucket Search results, displayName is the bucket name.
+        if not hit.display_name:
+            raise oci.exceptions.ServiceError(404, "MissingBucketName", {}, "Search returned no bucket name")
+        return client.get_bucket(namespace, hit.display_name, retry_strategy=strategy).data
+
+    buckets, errors = search_resource_details(
+        config, signer, region, "bucket", fetch_bucket,
+        compartment_ids=paths, retry_strategy=THROTTLE_RETRY_STRATEGY,
+    )
     rows = []
-    errors = []
+    for bucket in buckets:
+        if not is_public_access_type(bucket.public_access_type):
+            continue
+        owner_info = get_owner(bucket.defined_tags, config=config, config_profile=config_profile)
+        rows.append({
+            "region": region, "compartment_path": paths[bucket.compartment_id],
+            "name": bucket.name, "public_access": public_access_label(bucket.public_access_type),
+            "namespace": bucket.namespace or namespace,
+            "age": format_age_days(getattr(bucket, "time_created", None)),
+            "owner": owner_info.get("owner") or "-", "bucket_id": bucket.id or "-",
+        })
     for comp in compartments_to_check:
-        comp_rows, comp_errors = scan_compartment(
-            region,
-            object_storage,
-            namespace,
-            comp.details.id,
-            comp.fullpath,
-            config,
-            config_profile,
-        )
-        rows.extend(comp_rows)
-        for path, message in comp_errors:
-            errors.append((path, message))
         progress.compartment_finished(region, comp.fullpath)
-
-    return region, rows, errors
+    return region, rows, [(paths.get(scope, scope), message) for scope, message in errors]
 
 
 def fetch_object_storage_namespace(config, signer):
@@ -355,7 +249,7 @@ def write_excel_export(path, rows):
 
 
 def parse_cmd():
-    cmd = input_command_line(export_options=True)
+    cmd = input_command_line(export_options=True, multi_profile_option=True)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
     return cmd
 
@@ -456,6 +350,12 @@ def main():
         print("-" * len(header))
 
         sorted_rows = _sorted_rows(all_rows)
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'Public buckets', "export_columns": EXPORT_COLUMNS, "rows": sorted_rows,
+            "display_keys": ['region', 'compartment_path', 'name', 'public_access', 'age', 'owner'],
+            "int_columns": EXCEL_INT_COLUMNS,
+        }], errors=region_errors):
+            return
         for row in sorted_rows:
             print(
                 "{:<18} {:<28} {:<26} {:<24} {:>8}  {:<24}".format(

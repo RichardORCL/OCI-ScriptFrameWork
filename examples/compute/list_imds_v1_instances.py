@@ -1,6 +1,10 @@
 """
 List compute instances that still allow IMDS version 1 (legacy /opc/v1 endpoints).
 
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
 Oracle documents this on InstanceOptions.areLegacyImdsEndpointsDisabled:
   - false (default) -> IMDS v1 and v2 are enabled
   - true            -> v1 disabled (v2 only)
@@ -12,6 +16,7 @@ thread per region (OCI throttling is per region). Within each region, work is
 sequential; the first 429 in a region switches that region to THROTTLE_RETRY.
 
 Usage (from repository root):
+    python examples/compute/list_imds_v1_instances.py -cp all                 # unique tenancy + user profiles
     python examples/compute/list_imds_v1_instances.py
     python examples/compute/list_imds_v1_instances.py -cp DEFAULT -log imds_v1.txt
     python examples/compute/list_imds_v1_instances.py -c /root/prod
@@ -38,6 +43,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_resource_details,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -135,35 +142,18 @@ def call_with_manual_429_retry(operation, region):
         raise last_error
 
 
-def list_instances_in_compartment(compute, compartment_id, region):
-    return call_with_manual_429_retry(
-        lambda strategy: oci.pagination.list_call_get_all_results(
-            compute.list_instances,
-            compartment_id=compartment_id,
-            retry_strategy=strategy,
-        ).data,
-        region,
-    )
-
-
 def scan_region(config, signer, region, compartments_to_check):
-    """List instances in every compartment for one region (runs in a worker thread)."""
+    """Discover instances once per region and get authoritative IMDS settings."""
     regional_config = dict(config)
     regional_config["region"] = region
     compute = oci.core.ComputeClient(regional_config, signer=signer)
-    instances = []
-    errors = []
-    for comp in compartments_to_check:
-        try:
-            instances.extend(list_instances_in_compartment(compute, comp.details.id, region))
-        except oci.exceptions.ServiceError as e:
-            if e.status in (404, 403):
-                continue
-            if e.status == 429:
-                errors.append((comp.fullpath, "{} (retries exhausted)".format(e.message)))
-                continue
-            errors.append((comp.fullpath, e.message))
-    return region, instances, errors
+    paths = {comp.details.id: comp.fullpath for comp in compartments_to_check}
+    instances, errors = search_resource_details(
+        config, signer, region, "instance",
+        lambda hit, strategy: compute.get_instance(hit.identifier, retry_strategy=strategy).data,
+        compartment_ids=paths, retry_strategy=THROTTLE_RETRY_STRATEGY,
+    )
+    return region, instances, [(paths.get(scope, scope), message) for scope, message in errors]
 
 
 def collect_imds_v1_matches(region, instances, compartment_paths):
@@ -282,7 +272,7 @@ def apply_disable_imds_v1(config, signer, matches):
 
 
 def parse_cmd():
-    return input_command_line(disable_imds_v1_option=True)
+    return input_command_line(disable_imds_v1_option=True, multi_profile_option=True)
 
 
 def main():
@@ -370,6 +360,11 @@ def main():
 
         print("")
 
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'Instances with IMDS v1 enabled', "export_columns": [('region', 'Region'), ('compartment_path', 'Compartment'), ('display_name', 'Display name'), ('lifecycle_state', 'State'), ('instance_id', 'Instance OCID')],
+            "rows": matches,
+        }], errors=region_errors):
+            return
         header = "{:<18} {:<36} {:<30} {:<12} {:<24}".format(
             "Region", "Compartment", "Display name", "State", "Instance OCID"
         )

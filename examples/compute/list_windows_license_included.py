@@ -1,6 +1,10 @@
 """
 List RUNNING compute instances with Windows and OCI-provided license (license included).
 
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
 Matches instances where licensingConfigs contains type=WINDOWS and
 licenseType=OCI_PROVIDED (Windows Server license included / metered by OCI).
 
@@ -10,6 +14,7 @@ One thread per region; progress updates per completed compartment
 (compartments x regions = 100%).
 
 Usage (from repository root):
+    python examples/compute/list_windows_license_included.py -cp all                 # unique tenancy + user profiles
     python examples/compute/list_windows_license_included.py
     python examples/compute/list_windows_license_included.py -rg eu-frankfurt-1
     python examples/compute/list_windows_license_included.py -c /root/prod -log win.txt
@@ -18,7 +23,6 @@ Usage (from repository root):
 import os
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -32,6 +36,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_resource_details,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -47,8 +53,6 @@ oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCirc
 MIN_OCI_VERSION = "2.88.0"
 SCRIPT_VERSION = "26.10.28"
 
-_region_throttle_active = {}
-_region_throttle_lock = threading.Lock()
 
 THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
     max_attempts_check=True,
@@ -61,8 +65,6 @@ THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
     service_error_retry_config=oci.retry.retry_checkers.RETRYABLE_STATUSES_AND_CODES,
 ).get_retry_strategy()
 
-MANUAL_429_MAX_ATTEMPTS = 12
-MANUAL_429_BASE_SLEEP = 8
 
 LC = oci.core.models.LicensingConfig
 
@@ -86,49 +88,8 @@ class ScanProgress:
             )
 
 
-def mark_region_throttled(region):
-    with _region_throttle_lock:
-        _region_throttle_active[region] = True
-
-
-def retry_strategy_for_region(region):
-    with _region_throttle_lock:
-        if _region_throttle_active.get(region):
-            return THROTTLE_RETRY_STRATEGY
-    return oci.retry.DEFAULT_RETRY_STRATEGY
-
-
 def region_worker_count(regions):
     return max(1, len(regions))
-
-
-def call_with_manual_429_retry(operation, region):
-    last_error = None
-    for attempt in range(MANUAL_429_MAX_ATTEMPTS):
-        try:
-            strategy = retry_strategy_for_region(region)
-            return operation(strategy)
-        except oci.exceptions.ServiceError as e:
-            last_error = e
-            if e.status == 429:
-                mark_region_throttled(region)
-                if attempt < MANUAL_429_MAX_ATTEMPTS - 1:
-                    time.sleep(min(120, MANUAL_429_BASE_SLEEP * (2 ** attempt)))
-                    continue
-            raise
-    if last_error:
-        raise last_error
-
-
-def list_instances_in_compartment(compute, compartment_id, region):
-    return call_with_manual_429_retry(
-        lambda strategy: oci.pagination.list_call_get_all_results(
-            compute.list_instances,
-            compartment_id=compartment_id,
-            retry_strategy=strategy,
-        ).data,
-        region,
-    )
 
 
 def is_windows_license_included(instance):
@@ -187,22 +148,21 @@ def scan_region(config, signer, region, compartments_to_check, compartment_paths
     regional_config = dict(config)
     regional_config["region"] = region
     compute = oci.core.ComputeClient(regional_config, signer=signer)
-    rows = []
-    errors = []
+    paths = {comp.details.id: comp.fullpath for comp in compartments_to_check}
+    instances, errors = search_resource_details(
+        config, signer, region, "instance",
+        lambda hit, strategy: compute.get_instance(hit.identifier, retry_strategy=strategy).data,
+        compartment_ids=paths, retry_strategy=THROTTLE_RETRY_STRATEGY,
+    )
+    rows = collect_matches(region, instances, compartment_paths, config, config_profile)
     for comp in compartments_to_check:
-        try:
-            instances = list_instances_in_compartment(compute, comp.details.id, region)
-            rows.extend(collect_matches(region, instances, compartment_paths, config, config_profile))
-        except oci.exceptions.ServiceError as e:
-            if e.status not in (403, 404):
-                errors.append((comp.fullpath, e.message))
         progress.compartment_finished(region, comp.fullpath)
-    return region, rows, errors
+    return region, rows, [(paths.get(scope, scope), message) for scope, message in errors]
 
 
 def main():
     check_oci_version(MIN_OCI_VERSION)
-    cmd = input_command_line()
+    cmd = input_command_line(multi_profile_option=True)
 
     writer = None
     if cmd.log_file:
@@ -283,6 +243,11 @@ def main():
         print("")
 
         sorted_rows = sorted(all_rows, key=lambda r: (r["region"], r["compartment_path"], r["name"]))
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'Windows license included instances', "export_columns": [('region', 'Region'), ('compartment_path', 'Compartment'), ('name', 'Instance name'), ('lifecycle_state', 'Lifecycle'), ('ocpus', 'OCPUs'), ('age', 'Days'), ('owner', 'Owner')],
+            "rows": sorted_rows,
+        }], errors=region_errors):
+            return
         header = "{:<18} {:<32} {:<24} {:<12} {:>6} {:>8}  {:<24}".format(
             "Region", "Compartment", "Instance name", "Lifecycle", "OCPUs", "Days", "Owner"
         )

@@ -1,17 +1,24 @@
 """
 List compute instances across subscribed regions with shape, OS, licensing, storage, and owner.
 
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
 Output per instance: region, compartment, name, lifecycle, OS (from image), license status,
 OCPUs, GPUs, memory (GB), boot volume size and VPU, attached block volume count and total size (GB),
 owner (defined tags via get_owner), age in days (time_created).
 
 One thread per region; progress updates per completed compartment
 (compartments x regions = 100%).
+Compartments without discovered instances are skipped together. Attachment and
+volume details are fetched only for instances included in the report.
 
 IAM: read access to compute instances, volume attachments, block/boot volumes, and images
 in compartments scanned.
 
 Usage (from repository root):
+    python examples/compute/list_compute_instances.py -cp all                 # unique tenancy + user profiles
     python examples/compute/list_compute_instances.py
     python examples/compute/list_compute_instances.py -rg eu-frankfurt-1
     python examples/compute/list_compute_instances.py -c /root/prod -log instances.txt
@@ -39,6 +46,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_resource_details,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -277,22 +286,23 @@ def get_availability_domains(identity, tenancy_id, region):
     )
 
 
-def build_volume_caches(blockstorage, compartment_id, region):
-    boot_by_id = {}
-    block_by_id = {}
-    try:
-        for vol in paginate(region, blockstorage.list_boot_volumes, compartment_id=compartment_id):
-            if vol.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-                boot_by_id[vol.id] = vol
-    except oci.exceptions.ServiceError:
-        pass
-    try:
-        for vol in paginate(region, blockstorage.list_volumes, compartment_id=compartment_id):
-            if vol.lifecycle_state not in ("TERMINATED", "TERMINATING"):
-                block_by_id[vol.id] = vol
-    except oci.exceptions.ServiceError:
-        pass
-    return boot_by_id, block_by_id
+def build_volume_caches(blockstorage, boot_ids, block_ids, region):
+    """Fetch only volumes referenced by live attachments, including cross-compartment ones."""
+    caches, errors = [], []
+    for identifiers, default_getter in ((boot_ids, blockstorage.get_boot_volume), (block_ids, blockstorage.get_volume)):
+        cache = {}
+        for identifier in set(identifiers):
+            # A boot volume can be attached as a data disk. Its OCID still
+            # requires GetBootVolume, even in a VolumeAttachment record.
+            getter = blockstorage.get_boot_volume if identifier.startswith("ocid1.bootvolume.") else default_getter
+            try:
+                volume = call_with_manual_429_retry(
+                    lambda strategy: getter(identifier, retry_strategy=strategy).data, region)
+                cache[identifier] = volume
+            except oci.exceptions.ServiceError as error:
+                errors.append((identifier, "volume details: HTTP {} ({})".format(error.status, error.code)))
+        caches.append(cache)
+    return caches[0], caches[1], errors
 
 
 def build_attachment_maps(compute, compartment_id, region, availability_domains):
@@ -403,21 +413,30 @@ def scan_compartment(
     config,
     config_profile,
     image_cache,
+    instances,
 ):
     rows = []
     errors = []
+    if not instances:
+        return rows, errors
 
-    try:
-        instances = paginate(region, compute.list_instances, compartment_id=compartment_id)
-    except oci.exceptions.ServiceError as e:
-        if e.status in (403, 404):
-            return rows, errors
-        return rows, [(compartment_path, "list instances: {}".format(e.message))]
+    # Boot attachment listing is AD scoped. Avoid ADs with no report instances
+    # when every instance has an AD that appears in the tenancy's AD list.
+    instance_ads = {instance.availability_domain for instance in instances}
+    known_ads = {ad.name for ad in availability_domains}
+    if instance_ads and None not in instance_ads and instance_ads <= known_ads:
+        availability_domains = [ad for ad in availability_domains if ad.name in instance_ads]
 
-    boot_by_id, block_by_id = build_volume_caches(blockstorage, compartment_id, region)
     boot_by_instance, block_by_instance = build_attachment_maps(
         compute, compartment_id, region, availability_domains
     )
+    instance_ids = {instance.id for instance in instances}
+    boot_by_instance = {key: value for key, value in boot_by_instance.items() if key in instance_ids}
+    block_by_instance = {key: value for key, value in block_by_instance.items() if key in instance_ids}
+    boot_by_id, block_by_id, volume_errors = build_volume_caches(
+        blockstorage, boot_by_instance.values(),
+        [identifier for ids in block_by_instance.values() for identifier in ids], region)
+    errors.extend((compartment_path, "{}: {}".format(identifier, message)) for identifier, message in volume_errors)
 
     for instance in instances:
         if instance.lifecycle_state == "TERMINATED":
@@ -453,19 +472,35 @@ def scan_region(
     regional_config = dict(config)
     regional_config["region"] = region
     compute = oci.core.ComputeClient(regional_config, signer=signer)
-    blockstorage = oci.core.BlockstorageClient(regional_config, signer=signer)
-    identity = oci.identity.IdentityClient(regional_config, signer=signer)
     image_cache = {}
 
+    paths = {comp.details.id: comp.fullpath for comp in compartments_to_check}
+    instances, discovery_errors = search_resource_details(
+        config, signer, region, "instance",
+        lambda hit, strategy: compute.get_instance(hit.identifier, retry_strategy=strategy).data,
+        compartment_ids=paths, retry_strategy=THROTTLE_RETRY_STRATEGY,
+    )
+    by_compartment = {}
+    for instance in instances:
+        by_compartment.setdefault(instance.compartment_id, []).append(instance)
+    rows = []
+    errors = [(paths.get(scope, scope), message) for scope, message in discovery_errors]
+    populated_compartments = [comp for comp in compartments_to_check if comp.details.id in by_compartment]
+    empty_count = len(compartments_to_check) - len(populated_compartments)
+    progress.skip_remaining_compartments(region, empty_count, "No discovered instances ({})".format(empty_count))
+    if not populated_compartments:
+        return region, rows, errors
+
+    blockstorage = oci.core.BlockstorageClient(regional_config, signer=signer)
+    identity = oci.identity.IdentityClient(regional_config, signer=signer)
     try:
         availability_domains = get_availability_domains(identity, tenancy_id, region)
     except oci.exceptions.ServiceError as e:
-        progress.skip_remaining_compartments(region, len(compartments_to_check), "AD list failed")
-        return region, [], [("/region", "availability domains: {}".format(e.message))]
+        progress.skip_remaining_compartments(region, len(populated_compartments), "AD list failed")
+        errors.append(("/region", "availability domains: {}".format(e.message)))
+        return region, rows, errors
 
-    rows = []
-    errors = []
-    for comp in compartments_to_check:
+    for comp in populated_compartments:
         comp_rows, comp_errors = scan_compartment(
             region,
             compute,
@@ -476,6 +511,7 @@ def scan_region(
             config,
             config_profile,
             image_cache,
+            by_compartment[comp.details.id],
         )
         rows.extend(comp_rows)
         for path, message in comp_errors:
@@ -530,7 +566,7 @@ def write_excel_export(path, rows):
 
 
 def parse_cmd():
-    cmd = input_command_line(export_options=True)
+    cmd = input_command_line(export_options=True, multi_profile_option=True)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
     return cmd
 
@@ -617,8 +653,15 @@ def main():
         print("")
 
         sorted_rows = _sorted_rows(all_rows)
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'Compute instances', "export_columns": EXPORT_COLUMNS, "rows": sorted_rows,
+            "display_keys": ['region', 'compartment_path', 'instance_name', 'lifecycle_state', 'os', 'ocpus', 'gpus', 'memory_gb', 'boot_size_gb', 'block_volume_count', 'block_volume_total_gb', 'age_days', 'owner'],
+            "int_columns": EXCEL_INT_COLUMNS,
+            "float_columns": EXCEL_FLOAT_COLUMNS,
+        }], errors=region_errors):
+            return
         header = (
-            "{:<16} {:<24} {:<22} {:<10} {:<18} {:>5} {:>4} {:>6} {:>6} {:>6} {:>6} {:>8}"
+            "{:<16} {:<24} {:<22} {:<10} {:<18} {:>5} {:>4} {:>6} {:>6} {:>6} {:>6} {:>8}  {}"
         ).format(
             "Region",
             "Compartment",
@@ -632,13 +675,14 @@ def main():
             "Blk#",
             "BlkGB",
             "Days",
+            "Owner",
         )
         print(header)
         print("-" * len(header))
 
         for row in sorted_rows:
             print(
-                "{:<16} {:<24} {:<22} {:<10} {:<18} {:>5} {:>4} {:>6} {:>6} {:>6} {:>6} {:>8}".format(
+                "{:<16} {:<24} {:<22} {:<10} {:<18} {:>5} {:>4} {:>6} {:>6} {:>6} {:>6} {:>8}  {}".format(
                     row["region"],
                     _truncate(row["compartment_path"], 24),
                     _truncate(row["instance_name"], 22),
@@ -651,6 +695,7 @@ def main():
                     row["block_volume_count"],
                     row["block_volume_total_gb"],
                     row["age_days"],
+                    row["owner"],
                 )
             )
 

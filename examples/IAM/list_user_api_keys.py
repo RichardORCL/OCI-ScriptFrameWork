@@ -1,6 +1,10 @@
 """
 List IAM users in the tenancy and each user's API signing keys with creation time.
 
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
 IAM users and API keys are tenancy-wide resources. The script uses the tenancy home
 region Identity endpoint (or -rg if you pass a subscribed region).
 
@@ -14,6 +18,7 @@ IAM: inspect users, inspect user-api-keys, and (for domain names) inspect domain
 read users in identity domains via the Identity Domains API.
 
 Usage (from repository root):
+    python examples/IAM/list_user_api_keys.py -cp all                 # unique tenancy + user profiles
     python examples/IAM/list_user_api_keys.py
     python examples/IAM/list_user_api_keys.py -log user_api_keys.txt
     python examples/IAM/list_user_api_keys.py -csv report
@@ -38,6 +43,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_resource_details,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -317,11 +324,12 @@ def collect_user_records(identity, regional_config, signer, tenancy_id, errors):
                 )
             )
 
-    try:
-        iam_users = paginate(identity.list_users, compartment_id=tenancy_id)
-    except oci.exceptions.ServiceError as e:
-        errors.append(("tenancy", "list IAM users: {}".format(e.message)))
-        iam_users = []
+    iam_users, discovery_errors = search_resource_details(
+        regional_config, signer, regional_config["region"], "user",
+        lambda hit, strategy: identity.get_user(hit.identifier, retry_strategy=strategy).data,
+        retry_strategy=THROTTLE_RETRY_STRATEGY,
+    )
+    errors.extend(discovery_errors)
 
     for iam_user in iam_users:
         if iam_user.lifecycle_state == "DELETED":
@@ -464,7 +472,7 @@ def write_excel_export(path, rows):
 
 
 def parse_cmd():
-    cmd = input_command_line(export_options=True)
+    cmd = input_command_line(export_options=True, multi_profile_option=True)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
     return cmd
 
@@ -519,6 +527,12 @@ def main():
         print("")
 
         sorted_rows = _sorted_rows(all_rows)
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'User API keys', "export_columns": EXPORT_COLUMNS, "rows": sorted_rows,
+            "display_keys": ['user_name', 'user_email', 'identity_domain', 'api_key_state', 'api_key_fingerprint', 'age_days'],
+            "int_columns": EXCEL_INT_COLUMNS,
+        }], errors=errors):
+            return
         header = "{:<24} {:<28} {:<20} {:<10} {:<40} {:>8}".format(
             "User name",
             "Email",

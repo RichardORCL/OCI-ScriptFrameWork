@@ -6,6 +6,7 @@ It handles authentication, logging, region and compartment discovery so
 the script-specific logic can be added in the "Your code starts here" section.
 
 Usage:
+    python application.py -cp all                 # unique tenancy + user profiles
     python application.py                     # ~/.oci/config DEFAULT profile
     python application.py -cp MYPROFILE       # another profile
     python application.py -ip                 # Instance Principals (on an OCI compute instance)
@@ -25,6 +26,7 @@ import oci
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -52,7 +54,7 @@ def main():
     check_oci_version(min_version_required)
 
     # Check command line parameters
-    cmd = input_command_line()
+    cmd = input_command_line(multi_profile_option=True)
 
     # if logging to file, overwrite default print function to also write to file
     writer = None
@@ -115,6 +117,11 @@ def main():
         #           compute.list_instances, compartment_id=comp.details.id).data
         #       print(comp.fullpath, len(instances))
         ##########################################################################
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": "Compartments", "export_columns": [("compartment", "Compartment")],
+            "rows": [{"compartment": comp.fullpath} for comp in compartments],
+        }]):
+            return
         for comp in compartments:
             print("{}{}".format("  " * comp.level, comp.fullpath))
 

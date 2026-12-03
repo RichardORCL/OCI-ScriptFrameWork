@@ -1,8 +1,14 @@
 """
 List boot and block volumes that are not attached to a compute instance.
 
-Scans subscribed regions in parallel (one thread per region). Within each region,
-compartments are processed sequentially. A volume is unattached when no compute
+Discovery uses paginated OCI Resource Search, followed by service get APIs for
+live details. Search indexing can lag behind resource changes. Service list APIs
+remain for relationships or data not covered by resource discovery.
+
+Scans subscribed regions in parallel (one thread per region), with at most four
+attachment workers per region. Search discovers candidates first; empty regions
+skip attachment scans. Attached IDs are excluded before fetching volume details.
+Boot volumes attached as data disks are also excluded. A volume is unattached when no compute
 VolumeAttachment / BootVolumeAttachment references it with lifecycle ATTACHING, ATTACHED or
 DETACHING. Attachments are read from ALL compartments (also outside -c), because an
 attachment lives in the instance's compartment, which can differ from the volume's.
@@ -12,6 +18,7 @@ VPU per GB, owner (from defined tags via get_owner / ~/.oci/config), age in days
 (from the volume object's time_created).
 
 Usage (from repository root):
+    python examples/blockvolume/list_unattached_volumes.py -cp all                 # unique tenancy + user profiles
     python examples/blockvolume/list_unattached_volumes.py
     python examples/blockvolume/list_unattached_volumes.py -rg eu-frankfurt-1
     python examples/blockvolume/list_unattached_volumes.py -c /root/prod -log unattached.txt
@@ -40,6 +47,8 @@ if _REPO_ROOT not in sys.path:
 from ocimodules.functions import (
     login,
     input_command_line,
+    submit_profile_report,
+    search_region_resources,
     create_signer,
     check_oci_version,
     MyWriter,
@@ -57,7 +66,7 @@ EXCEL_INT_COLUMNS = frozenset({"size_gb", "vpu", "age"})
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
 
 MIN_OCI_VERSION = "2.88.0"
-SCRIPT_VERSION = "26.10.28"
+SCRIPT_VERSION = "26.12.03"
 DEFAULT_CSV_EXPORT = "unattached_volumes.csv"
 DEFAULT_XLSX_EXPORT = "unattached_volumes.xlsx"
 
@@ -90,6 +99,7 @@ THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
 
 MANUAL_429_MAX_ATTEMPTS = 12
 MANUAL_429_BASE_SLEEP = 8
+ATTACHMENT_WORKERS = 4
 
 # Attachment states that mean the volume is (still) in use by an instance
 ATTACHED_STATES = frozenset({"ATTACHING", "ATTACHED", "DETACHING"})
@@ -214,79 +224,57 @@ def get_availability_domains(identity, tenancy_id, region):
 
 
 def attached_volume_ids(compute, compartment_id, region, availability_domains):
-    block_ids = set()
-    boot_ids = set()
-
-    for attachment in paginate(region, compute.list_volume_attachments, compartment_id=compartment_id):
-        if attachment.lifecycle_state in ATTACHED_STATES and attachment.volume_id:
-            block_ids.add(attachment.volume_id)
+    """Keep successful results even when another attachment list is denied."""
+    block_ids, boot_ids, errors = set(), set(), []
+    try:
+        attachments = paginate(region, compute.list_volume_attachments, compartment_id=compartment_id)
+        block_ids.update(attachment.volume_id for attachment in attachments
+                         if attachment.lifecycle_state in ATTACHED_STATES and attachment.volume_id)
+    except oci.exceptions.ServiceError as error:
+        errors.append("data attachments: HTTP {} ({})".format(error.status, error.code))
 
     for ad in availability_domains:
-        for attachment in paginate(
-            region,
-            compute.list_boot_volume_attachments,
-            availability_domain=ad.name,
-            compartment_id=compartment_id,
-        ):
-            if attachment.lifecycle_state in ATTACHED_STATES and attachment.boot_volume_id:
-                boot_ids.add(attachment.boot_volume_id)
-
-    return block_ids, boot_ids
-
-
-def collect_region_attachments(region, compute, availability_domains, all_compartments, progress):
-    """
-    Attached block / boot volume OCIDs in a region, from the attachments in ALL compartments.
-
-    Attachments live in the instance's compartment, which can differ from the volume's
-    compartment (and can be outside the -c filter), so every compartment is checked.
-    Returns (block_ids, boot_ids, gaps) where gaps lists compartments whose attachments
-    could not be read (volumes attached from there would wrongly look unattached).
-    """
-    block_ids = set()
-    boot_ids = set()
-    gaps = []
-    for comp in all_compartments:
         try:
-            comp_block, comp_boot = attached_volume_ids(
-                compute, comp.details.id, region, availability_domains
-            )
-            block_ids |= comp_block
-            boot_ids |= comp_boot
-        except oci.exceptions.ServiceError as e:
-            gaps.append((comp.fullpath, "attachments: {} {}".format(e.status, e.message)))
-        progress.compartment_finished(region, "attachments " + comp.fullpath)
+            attachments = paginate(
+                region, compute.list_boot_volume_attachments,
+                availability_domain=ad.name, compartment_id=compartment_id)
+            boot_ids.update(attachment.boot_volume_id for attachment in attachments
+                            if attachment.lifecycle_state in ATTACHED_STATES and attachment.boot_volume_id)
+        except oci.exceptions.ServiceError as error:
+            errors.append("boot attachments ({}): HTTP {} ({})".format(ad.name, error.status, error.code))
+    return block_ids, boot_ids, errors
+
+
+def collect_region_attachments(region, config, signer, availability_domains, all_compartments, progress):
+    """Read live attachments in ALL compartments, with a client per worker.
+
+    Even with -c, the attached instance can live outside the volume's subtree.
+    Gaps are returned explicitly: unreadable attachments prevent certainty that
+    remaining candidates are unattached. Never use Search to omit compartments.
+    """
+    block_ids, boot_ids, gaps = set(), set(), []
+    if not all_compartments:
+        return block_ids, boot_ids, gaps
+    regional_config = dict(config)
+    regional_config["region"] = region
+    worker_state = threading.local()
+
+    def scan(compartment):
+        if not hasattr(worker_state, "compute"):
+            worker_state.compute = oci.core.ComputeClient(dict(regional_config), signer=signer)
+        return attached_volume_ids(worker_state.compute, compartment.details.id, region, availability_domains)
+
+    with ThreadPoolExecutor(max_workers=min(ATTACHMENT_WORKERS, len(all_compartments))) as executor:
+        futures = {executor.submit(scan, comp): comp for comp in all_compartments}
+        for future in as_completed(futures):
+            comp = futures[future]
+            comp_block, comp_boot, errors = future.result()
+            block_ids.update(comp_block)
+            boot_ids.update(comp_boot)
+            gaps.extend((comp.fullpath, message) for message in errors)
+            progress.compartment_finished(region, "attachments " + comp.fullpath)
     return block_ids, boot_ids, gaps
 
-
-def scan_compartment(region, blockstorage, compartment_id, compartment_path, config, config_profile,
-                     block_attached, boot_attached):
-    rows = []
-    errors = []
-
-    try:
-        for volume in paginate(region, blockstorage.list_volumes, compartment_id=compartment_id):
-            if volume.lifecycle_state in ("TERMINATED", "TERMINATING"):
-                continue
-            if volume.id in block_attached:
-                continue
-            rows.append(_volume_row(region, "block", compartment_path, volume, config, config_profile))
-    except oci.exceptions.ServiceError as e:
-        if e.status not in (403, 404):
-            errors.append((compartment_path, "block volumes: {}".format(e.message)))
-
-    try:
-        for volume in paginate(region, blockstorage.list_boot_volumes, compartment_id=compartment_id):
-            if volume.lifecycle_state in ("TERMINATED", "TERMINATING"):
-                continue
-            if volume.id in boot_attached:
-                continue
-            rows.append(_volume_row(region, "boot", compartment_path, volume, config, config_profile))
-    except oci.exceptions.ServiceError as e:
-        if e.status not in (403, 404):
-            errors.append((compartment_path, "boot volumes: {}".format(e.message)))
-
-    return rows, errors
 
 
 def _volume_row(region, volume_type, compartment_path, volume, config, config_profile):
@@ -306,45 +294,79 @@ def _volume_row(region, volume_type, compartment_path, volume, config, config_pr
 
 
 def scan_region(config, signer, tenancy_id, region, compartments_to_check, all_compartments,
-                config_profile, progress):
+                config_profile, progress, min_age_days=0):
+    paths = {comp.details.id: comp.fullpath for comp in compartments_to_check}
+    work_count = len(compartments_to_check) + len(all_compartments)
+    candidates, errors = {}, []
+    # Only Search summaries are needed until attachment IDs have been excluded.
+    for resource_type, volume_type in (("volume", "block"), ("bootvolume", "boot")):
+        try:
+            hits = []
+            if paths:
+                hits = call_with_manual_429_retry(
+                    lambda strategy: search_region_resources(
+                        config, signer, region, resource_type, compartment_ids=paths, retry_strategy=strategy),
+                    region,
+                )
+        except oci.exceptions.ServiceError as error:
+            errors.append(("/region", "Search {}: HTTP {} ({})".format(resource_type, error.status, error.code)))
+            hits = []
+        # Creation time is immutable. Unknown indexed dates still need a live
+        # get; the existing final age filter checks those after enrichment.
+        candidates[volume_type] = []
+        for hit in hits:
+            age = format_volume_age_days(hit.time_created)
+            if min_age_days > 0 and age != "-" and int(age) < min_age_days:
+                continue
+            candidates[volume_type].append(hit)
+
+    if not any(candidates.values()):
+        progress.skip_remaining_compartments(region, work_count, "No candidate volumes")
+        return region, [], errors, []
+
     regional_config = dict(config)
     regional_config["region"] = region
-    blockstorage = oci.core.BlockstorageClient(regional_config, signer=signer)
-    compute = oci.core.ComputeClient(regional_config, signer=signer)
-    identity = oci.identity.IdentityClient(regional_config, signer=signer)
-    try:
-        availability_domains = get_availability_domains(identity, tenancy_id, region)
-    except oci.exceptions.ServiceError as e:
-        progress.skip_remaining_compartments(
-            region, len(compartments_to_check) + len(all_compartments), "AD list failed"
-        )
-        return region, [], [("/region", "availability domains: {}".format(e.message))], [
-            ("/region", "availability domains: {}".format(e.message))
-        ]
+    availability_domains = []
+    if candidates["boot"]:
+        identity = oci.identity.IdentityClient(regional_config, signer=signer)
+        try:
+            availability_domains = get_availability_domains(identity, tenancy_id, region)
+        except oci.exceptions.ServiceError as error:
+            message = "availability domains: HTTP {} ({})".format(error.status, error.code)
+            progress.skip_remaining_compartments(region, work_count, "AD list failed")
+            return region, [], errors + [("/region", message)], [("/region", message)]
+        # Boot attachments cannot span ADs. Fall back to every AD if Search
+        # omitted an AD or returned one that does not match the live AD list.
+        candidate_ads = {hit.availability_domain for hit in candidates["boot"]}
+        known_ads = {ad.name for ad in availability_domains}
+        if candidate_ads and None not in candidate_ads and candidate_ads <= known_ads:
+            availability_domains = [ad for ad in availability_domains if ad.name in candidate_ads]
 
     block_attached, boot_attached, gaps = collect_region_attachments(
-        region, compute, availability_domains, all_compartments, progress
-    )
-
+        region, config, signer, availability_domains, all_compartments, progress)
+    # A boot volume may be listed as a data attachment. Use the union for both
+    # candidate types, regardless of which compartment contains the instance.
+    attached = block_attached | boot_attached
+    remaining = [(kind, hit) for kind, hits in candidates.items() for hit in hits if hit.identifier not in attached]
     rows = []
-    errors = []
-    for comp in compartments_to_check:
-        comp_rows, comp_errors = scan_compartment(
-            region,
-            blockstorage,
-            comp.details.id,
-            comp.fullpath,
-            config,
-            config_profile,
-            block_attached,
-            boot_attached,
-        )
-        rows.extend(comp_rows)
-        for path, message in comp_errors:
-            errors.append((path, message))
-        progress.compartment_finished(region, comp.fullpath)
-
+    if remaining:
+        blockstorage = oci.core.BlockstorageClient(regional_config, signer=signer)
+        for volume_type, hit in remaining:
+            getter = blockstorage.get_boot_volume if volume_type == "boot" else blockstorage.get_volume
+            try:
+                volume = call_with_manual_429_retry(
+                    lambda strategy: getter(hit.identifier, retry_strategy=strategy).data, region)
+            except oci.exceptions.ServiceError as error:
+                errors.append((paths.get(hit.compartment_id, hit.compartment_id),
+                               "get {} {}: HTTP {} ({})".format(volume_type, hit.display_name or hit.identifier,
+                                                               error.status, error.code)))
+                continue
+            if volume.compartment_id not in paths or (volume.lifecycle_state or "").upper() in ("TERMINATED", "TERMINATING", "DELETED", "DELETING"):
+                continue
+            rows.append(_volume_row(region, volume_type, paths[volume.compartment_id], volume, config, config_profile))
+    progress.skip_remaining_compartments(region, len(compartments_to_check), "Volume candidates processed")
     return region, rows, errors, gaps
+
 
 
 def _sorted_rows(all_rows):
@@ -393,7 +415,7 @@ def write_excel_export(path, rows):
 
 
 def parse_cmd():
-    cmd = input_command_line(export_options=True, min_age_option=True)
+    cmd = input_command_line(export_options=True, min_age_option=True, multi_profile_option=True)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
     return cmd
 
@@ -472,6 +494,7 @@ def main():
                     compartments,
                     cmd.config_profile,
                     progress,
+                    cmd.min_age_days,
                 ): region
                 for region in regions
             }
@@ -500,6 +523,12 @@ def main():
         print("-" * len(header))
 
         sorted_rows = _sorted_rows(all_rows)
+        if submit_profile_report(cmd, tenant_name, [{
+            "title": 'Unattached volumes', "export_columns": EXPORT_COLUMNS, "rows": sorted_rows,
+            "display_keys": ['region', 'type', 'compartment_path', 'name', 'size_gb', 'vpu', 'age', 'owner'],
+            "int_columns": EXCEL_INT_COLUMNS,
+        }], errors=region_errors + [("Attachment visibility gap",) + gap for gap in attachment_gaps]):
+            return
         for row in sorted_rows:
             print("{:<18} {:<6} {:<28} {:<24} {:>8} {:>6} {:>8}  {:<24}".format(
                 row["region"],
