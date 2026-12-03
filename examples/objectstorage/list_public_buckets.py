@@ -14,9 +14,11 @@ owner (defined tags via get_owner), age in days (from time_created).
 One thread per region; progress updates per completed compartment
 (compartments x regions = 100%).
 
+IAM (read only): inspect compartments, read buckets and read objectstorage-namespaces.
+
 Usage (from repository root):
-    python examples/objectstorage/list_public_buckets.py -cp all                 # unique tenancy + user profiles
     python examples/objectstorage/list_public_buckets.py
+    python examples/objectstorage/list_public_buckets.py -cp all
     python examples/objectstorage/list_public_buckets.py -rg eu-frankfurt-1
     python examples/objectstorage/list_public_buckets.py -c /root/prod -log public_buckets.txt
     python examples/objectstorage/list_public_buckets.py -csv report
@@ -55,6 +57,7 @@ from ocimodules.functions import (
     get_owner,
     resolve_export_paths,
     write_excel_export_file,
+    compartments_to_scan,
 )
 
 EXCEL_INT_COLUMNS = frozenset({"age"})
@@ -160,18 +163,6 @@ def format_age_days(time_created):
     if days < 0:
         return "0"
     return str(days)
-
-
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c
-        for c in all_compartments
-        if _instance_in_compartment_subtree(
-            c.details.id, selected_compartment_id, all_compartments
-        )
-    ]
 
 
 def scan_region(config, signer, namespace, region, compartments_to_check, config_profile, progress):
@@ -406,17 +397,6 @@ def _truncate(text, max_len):
     if len(text) <= max_len:
         return text
     return text[: max_len - 3] + "..."
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
 
 
 if __name__ == "__main__":

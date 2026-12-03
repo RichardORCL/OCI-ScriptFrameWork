@@ -17,9 +17,12 @@ Output columns: region, volume type, compartment path, display name, size (GB),
 VPU per GB, owner (from defined tags via get_owner / ~/.oci/config), age in days
 (from the volume object's time_created).
 
+IAM (read only): inspect compartments, read volume-family and instance-family in the
+scanned compartments (attachments are read in all accessible compartments).
+
 Usage (from repository root):
-    python examples/blockvolume/list_unattached_volumes.py -cp all                 # unique tenancy + user profiles
     python examples/blockvolume/list_unattached_volumes.py
+    python examples/blockvolume/list_unattached_volumes.py -cp all
     python examples/blockvolume/list_unattached_volumes.py -rg eu-frankfurt-1
     python examples/blockvolume/list_unattached_volumes.py -c /root/prod -log unattached.txt
     python examples/blockvolume/list_unattached_volumes.py -csv report
@@ -59,6 +62,7 @@ from ocimodules.functions import (
     get_owner,
     resolve_export_paths,
     write_excel_export_file,
+    compartments_to_scan,
 )
 
 EXCEL_INT_COLUMNS = frozenset({"size_gb", "vpu", "age"})
@@ -204,15 +208,6 @@ def vpu_display(volume):
     if vpu is None:
         return "-"
     return str(vpu)
-
-
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c for c in all_compartments
-        if _instance_in_compartment_subtree(c.details.id, selected_compartment_id, all_compartments)
-    ]
 
 
 def get_availability_domains(identity, tenancy_id, region):
@@ -604,17 +599,6 @@ def _truncate(text, max_len):
     if len(text) <= max_len:
         return text
     return text[: max_len - 3] + "..."
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
 
 
 if __name__ == "__main__":

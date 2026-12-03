@@ -9,11 +9,11 @@ Minimum IAM: inspect compartments in tenancy and inspect vcns in the compartment
 being scanned. Read-only; no network resources are changed.
 
 Usage (from repository root):
-    python3 examples/networking/list_all_vcn.py -cp all                 # unique tenancy + user profiles
-    python3 examples/networking/list_all_vcn.py
-    python3 examples/networking/list_all_vcn.py -cp MYPROFILE
-    python3 examples/networking/list_all_vcn.py -rg eu-frankfurt-1
-    python3 examples/networking/list_all_vcn.py -c /root/prod -log vcns.txt
+    python examples/networking/list_all_vcn.py
+    python examples/networking/list_all_vcn.py -cp all
+    python examples/networking/list_all_vcn.py -cp MYPROFILE
+    python examples/networking/list_all_vcn.py -rg eu-frankfurt-1
+    python examples/networking/list_all_vcn.py -c /root/prod -log vcns.txt
 """
 
 import os
@@ -38,32 +38,13 @@ from ocimodules.functions import (
     SubscribedRegions,
     GetFullCompartments,
     FindCompartment,
+    compartments_to_scan,
 )
 
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
 
 MIN_OCI_VERSION = "2.88.0"
 SCRIPT_VERSION = "26.12.02"
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
-
-
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c for c in all_compartments
-        if _instance_in_compartment_subtree(c.details.id, selected_compartment_id, all_compartments)
-    ]
 
 
 def cidr_ranges(resource):
@@ -137,7 +118,7 @@ def main():
         sys.stdout = writer
 
     try:
-        print("Application Version: {}".format(SCRIPT_VERSION))
+        print("Script: list_all_vcn.py  Version: {}".format(SCRIPT_VERSION))
         config, signer = create_signer(
             cmd.config_profile, cmd.is_instance_principals, cmd.is_delegation_token, cmd.is_security_token,
             interactive=(cmd.interactive_profile != ""), region=cmd.region,

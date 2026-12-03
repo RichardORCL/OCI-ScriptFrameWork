@@ -13,9 +13,11 @@ Output: region, compartment path, instance name, lifecycle state, OCPU count, ow
 One thread per region; progress updates per completed compartment
 (compartments x regions = 100%).
 
+IAM (read only): inspect compartments and read instances in the scanned compartments.
+
 Usage (from repository root):
-    python examples/compute/list_windows_license_included.py -cp all                 # unique tenancy + user profiles
     python examples/compute/list_windows_license_included.py
+    python examples/compute/list_windows_license_included.py -cp all
     python examples/compute/list_windows_license_included.py -rg eu-frankfurt-1
     python examples/compute/list_windows_license_included.py -c /root/prod -log win.txt
 """
@@ -46,6 +48,7 @@ from ocimodules.functions import (
     GetFullCompartments,
     FindCompartment,
     get_owner,
+    compartments_to_scan,
 )
 
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
@@ -113,15 +116,6 @@ def format_instance_age_days(time_created):
     dt = time_created if time_created.tzinfo else time_created.replace(tzinfo=timezone.utc)
     days = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).days
     return str(max(days, 0))
-
-
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c for c in all_compartments
-        if _instance_in_compartment_subtree(c.details.id, selected_compartment_id, all_compartments)
-    ]
 
 
 def collect_matches(region, instances, compartment_paths, config, config_profile):
@@ -300,17 +294,6 @@ def _truncate(text, max_len):
     if len(text) <= max_len:
         return text
     return text[: max_len - 3] + "..."
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
 
 
 if __name__ == "__main__":

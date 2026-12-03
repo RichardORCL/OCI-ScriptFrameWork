@@ -15,9 +15,11 @@ Scans every subscribed region unless -rg selects one region. Uses one worker
 thread per region (OCI throttling is per region). Within each region, work is
 sequential; the first 429 in a region switches that region to THROTTLE_RETRY.
 
+IAM: inspect compartments and read instances (read only); -disable needs manage instances.
+
 Usage (from repository root):
-    python examples/compute/list_imds_v1_instances.py -cp all                 # unique tenancy + user profiles
     python examples/compute/list_imds_v1_instances.py
+    python examples/compute/list_imds_v1_instances.py -cp all
     python examples/compute/list_imds_v1_instances.py -cp DEFAULT -log imds_v1.txt
     python examples/compute/list_imds_v1_instances.py -c /root/prod
     python examples/compute/list_imds_v1_instances.py -disable   # set IMDS v2-only on matches
@@ -52,6 +54,7 @@ from ocimodules.functions import (
     SubscribedRegions,
     GetFullCompartments,
     FindCompartment,
+    compartments_to_scan,
 )
 
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
@@ -111,15 +114,6 @@ def imds_setting_label(instance):
     if imds_v1_enabled(instance):
         return "v1+v2 (legacy v1 enabled)"
     return "v2 only"
-
-
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c for c in all_compartments
-        if _instance_in_compartment_subtree(c.details.id, selected_compartment_id, all_compartments)
-    ]
 
 
 def call_with_manual_429_retry(operation, region):
@@ -418,18 +412,6 @@ def _truncate(text, max_len):
     if len(text) <= max_len:
         return text
     return text[: max_len - 3] + "..."
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    """True if instance compartment is the selected compartment or a descendant."""
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
 
 
 if __name__ == "__main__":

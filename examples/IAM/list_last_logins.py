@@ -14,11 +14,11 @@ can lag behind changes. Identity-domain users use the SCIM API.
 -cp all combines unique tenancy/user profiles with a Tenancy name column.
 
 Usage (from repository root):
-    python3 examples/IAM/list_lasts_logins.py
-    python3 examples/IAM/list_lasts_logins.py -cp MYPROFILE
-    python3 examples/IAM/list_lasts_logins.py -cp all
-    python3 examples/IAM/list_lasts_logins.py -c /root/prod
-    python3 examples/IAM/list_lasts_logins.py -log user_logins.txt
+    python examples/IAM/list_last_logins.py
+    python examples/IAM/list_last_logins.py -cp MYPROFILE
+    python examples/IAM/list_last_logins.py -cp all
+    python examples/IAM/list_last_logins.py -c /root/prod
+    python examples/IAM/list_last_logins.py -log user_logins.txt
 """
 
 import os
@@ -44,6 +44,7 @@ from ocimodules.functions import (
     SubscribedRegions,
     GetFullCompartments,
     FindCompartment,
+    compartments_to_scan,
 )
 
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
@@ -98,25 +99,11 @@ def list_domain_users(client):
             break
 
 
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
-
-
 def collect_users(identity, config, signer, compartments, selected_id):
     records = {}
     warnings = []
     seen_domains = set()
-    scan_compartments = [
-        c for c in compartments
-        if not selected_id or _instance_in_compartment_subtree(c.details.id, selected_id, compartments)
-    ]
+    scan_compartments = compartments_to_scan(compartments, selected_id)
     for comp in scan_compartments:
         try:
             domains = paginate(identity.list_domains, compartment_id=comp.details.id)
@@ -205,7 +192,7 @@ def main():
         writer = MyWriter(sys.stdout, cmd.log_file)
         sys.stdout = writer
     try:
-        print("Application Version: {}".format(SCRIPT_VERSION))
+        print("Script: list_last_logins.py  Version: {}".format(SCRIPT_VERSION))
         config, signer = create_signer(
             cmd.config_profile, cmd.is_instance_principals, cmd.is_delegation_token, cmd.is_security_token,
             interactive=(cmd.interactive_profile != ""), region=cmd.region,

@@ -18,8 +18,8 @@ IAM: inspect users, inspect user-api-keys, and (for domain names) inspect domain
 read users in identity domains via the Identity Domains API.
 
 Usage (from repository root):
-    python examples/IAM/list_user_api_keys.py -cp all                 # unique tenancy + user profiles
     python examples/IAM/list_user_api_keys.py
+    python examples/IAM/list_user_api_keys.py -cp all
     python examples/IAM/list_user_api_keys.py -log user_api_keys.txt
     python examples/IAM/list_user_api_keys.py -csv report
     python examples/IAM/list_user_api_keys.py -excel report

@@ -6,8 +6,8 @@ It handles authentication, logging, region and compartment discovery so
 the script-specific logic can be added in the "Your code starts here" section.
 
 Usage:
-    python application.py -cp all                 # unique tenancy + user profiles
     python application.py                     # ~/.oci/config DEFAULT profile
+    python application.py -cp all             # every unique tenancy + user profile, one combined listing
     python application.py -cp MYPROFILE       # another profile
     python application.py -ip                 # Instance Principals (on an OCI compute instance)
     python application.py -dt                 # Delegation Token (OCI Cloud Shell, auto-detected)
@@ -43,15 +43,15 @@ oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCirc
 #################################################
 #           Application Configuration           #
 #################################################
-min_version_required = "2.88.0"
-application_version = "26.10.28"
+MIN_OCI_VERSION = "2.88.0"
+SCRIPT_VERSION = "26.12.03"
 
 
 ##########################################################################
 # Main Program
 ##########################################################################
 def main():
-    check_oci_version(min_version_required)
+    check_oci_version(MIN_OCI_VERSION)
 
     # Check command line parameters
     cmd = input_command_line(multi_profile_option=True)
@@ -63,7 +63,7 @@ def main():
         sys.stdout = writer
 
     try:
-        print("Application Version: {}".format(application_version))
+        print("Script: application.py  Version: {}".format(SCRIPT_VERSION))
 
         #################################################
         # oci config and "login" check
@@ -110,12 +110,16 @@ def main():
         ##########################################################################
         # Your code starts here
         #
-        # Examples:
-        #   compute = oci.core.ComputeClient(config, signer=signer)
-        #   for comp in compartments:
-        #       instances = oci.pagination.list_call_get_all_results(
-        #           compute.list_instances, compartment_id=comp.details.id).data
-        #       print(comp.fullpath, len(instances))
+        # Prefer Resource Search for discovery, then get APIs for live details:
+        #   scope = compartments_to_scan(compartments, selected_compartment.details.id
+        #                                if selected_compartment else None)
+        #   hits = search_region_resources(config, signer, config["region"], "Instance",
+        #                                  compartment_ids=[c.details.id for c in scope])
+        #   for hit in hits:
+        #       print(hit.display_name, hit.lifecycle_state)
+        #
+        # For -cp all support, pass typed rows to submit_profile_report() and
+        # return when it returns True, before printing or exporting (see below).
         ##########################################################################
         if submit_profile_report(cmd, tenant_name, [{
             "title": "Compartments", "export_columns": [("compartment", "Compartment")],

@@ -26,7 +26,8 @@ AI coding agents should follow **[AGENTS.md](AGENTS.md)** for conventions when a
 ## Requirements
 
 - Python 3.8 or newer
-- OCI Python SDK 2.88.0 or newer
+- OCI Python SDK 2.88.0 or newer (the OCVS examples need a newer SDK, see [Examples](#examples))
+- Optional: `openpyxl` for `-excel` exports
 
 ```bash
 pip install -r requirements.txt
@@ -101,7 +102,7 @@ python application.py [options]
 
 | Option | Description |
 | --- | --- |
-| `-cp PROFILE` | Config profile inside `~/.oci/config` (default: `DEFAULT`); inventory scripts also accept `all` for unique tenancy + user pairs |
+| `-cp PROFILE` | Config profile inside `~/.oci/config` (default: `DEFAULT`); most scripts also accept `all`, see [below](#multiple-profiles--cp-all) |
 | `-ip` | Use Instance Principals for authentication |
 | `-dt` | Use Delegation Token for authentication (Cloud Shell) |
 | `-st` | Use Session (security token) authentication with an existing session profile; combine with `-cp` to pick it |
@@ -111,35 +112,13 @@ python application.py [options]
 | `-log [FILE]` | Also write all output to a log file (default file name: `log.txt`) |
 | `-h` | Show help |
 
-Use `-cp all` with the starter or inventory examples to run profiles sequentially.
-Profiles sharing the same tenancy **and** user run once; different users in the
-same tenancy run separately. API-key profiles take precedence over session aliases.
-Session profiles use the token subject as the user identity and authenticate with
-their existing token. `-cp all -st` selects only session profiles. A failed profile
-does not stop the remaining runs, and any failed or unreadable profile gives the
-batch a nonzero exit status.
-
-Results appear in one combined listing, with a **Tenancy name** column on every
-row. CSV/Excel exports also combine the profiles into the requested filenames;
-`-log` writes one combined log. Reports with multiple sections keep those sections
-(for example, VCN networks and IP addresses), each combined across tenancies.
-Region, compartment and script-specific filters apply to each profile.
-Config discovery follows the SDK order: `~/.oci/config`, then
-`OCI_CONFIG_FILE` if the default is missing, then `~/.oraclebmc/config`.
-Batch mode cannot be combined with Instance Principals, delegation tokens, Cloud
-Shell or interactive login. ESXi provisioning and IMDS `-disable` require a single
-profile.
-
-```bash
-python examples/networking/list_all_vcn.py -cp all
-python examples/compute/list_compute_instances.py -cp all -csv inventory
-```
+Scripts may add their own options (for example `-csv`, `-excel`, `-minage`, `-vcn`, `-hours`); run a script with `-h` to see them.
 
 Example run:
 
 ```text
 $ python application.py -c /root/prod -log
-Application Version: 26.10.28
+Script: application.py  Version: 26.12.03
 OCI SDK Version: 2.189.0
 Logged in as: jane.doe@example.com @ eu-frankfurt-1
 Tenant Name: mytenancy (ocid1.tenancy.oc1..aaaa...)
@@ -154,23 +133,35 @@ Working Compartment: /root/prod (ocid1.compartment.oc1..aaaa...)
 ...
 ```
 
+### Multiple profiles (`-cp all`)
+
+`-cp all` runs the script once per unique **tenancy + user** found in the OCI config file, and prints one combined listing with a **Tenancy name** column. CSV/Excel exports and `-log` are combined the same way.
+
+- Profiles with the same tenancy and user run once (API-key profiles win over session aliases); different users in the same tenancy run separately. `-cp all -st` uses only session profiles.
+- `-rg`, `-c` and script options apply to every profile.
+- A failed profile does not stop the batch, but the exit status is nonzero.
+- Not available with `-ip`, `-dt`, Cloud Shell or `--interactive`, nor for `add_esxi_hosts.py` and `list_imds_v1_instances.py -disable`.
+
+```bash
+python examples/networking/list_all_vcn.py -cp all
+python examples/compute/list_compute_instances.py -cp all -csv inventory
+```
+
 ## Creating a new script
 
 1. Copy `application.py` to a new file (e.g. `list_instances.py`).
 2. Keep the top part (version check, command line, login, regions, compartments).
-3. Replace the block under `# Your code starts here` with your logic. `config`, `signer`, `compartments`, `regions` and `selected_compartment` are ready to use:
+3. Replace the block under `# Your code starts here` with your logic. `config`, `signer`, `compartments`, `regions` and `selected_compartment` are ready to use. Prefer Resource Search for discovery (import `compartments_to_scan` and `search_region_resources` from `ocimodules.functions`):
 
 ```python
-compute = oci.core.ComputeClient(config, signer=signer)
-targets = [selected_compartment] if selected_compartment else compartments
-for comp in targets:
-    instances = oci.pagination.list_call_get_all_results(
-        compute.list_instances, compartment_id=comp.details.id).data
-    for inst in instances:
-        print("{:<40} {:<30} {}".format(comp.fullpath, inst.display_name, inst.lifecycle_state))
+scope = compartments_to_scan(compartments, selected_compartment.details.id if selected_compartment else None)
+hits = search_region_resources(config, signer, config["region"], "Instance",
+                               compartment_ids=[c.details.id for c in scope])
+for hit in hits:
+    print("{:<30} {}".format(hit.display_name, hit.lifecycle_state))
 ```
 
-To work across all subscribed regions, loop over `regions` and set `config["region"]` before creating each client.
+To work across all subscribed regions, loop over `regions` and use a regional config (`regional_config = dict(config); regional_config["region"] = region`) for each client. For a full multi-region report, start from one of the [examples](#examples) instead.
 
 ## Functions available in `ocimodules/functions.py`
 
@@ -178,10 +169,11 @@ To work across all subscribed regions, loop over `regions` and set `config["regi
 
 | Function | Description |
 | --- | --- |
-| `input_command_line(..., multi_profile_option=False)` | Parses the standard CLI and optional export/service flags. Set `multi_profile_option=True` to enable `-cp all` for inventory scripts: it runs isolated child processes and exits with the batch status. A single-profile call returns an `argparse.Namespace`. |
+| `input_command_line(export_options=False, min_age_option=False, disable_imds_v1_option=False, vcn_option=False, multi_profile_option=False, extra_arguments=None)` | Parses the standard CLI and returns an `argparse.Namespace`. The `*_option` flags add shared options (`-csv`/`-excel`, `-minage`, `-disable`, `-vcn`). `extra_arguments(parser)` registers script-specific options so they show in `-h`. `multi_profile_option=True` enables `-cp all`, which runs the batch and exits. |
 | `submit_profile_report(cmd, tenancy_name, tables, errors=None)` | In a batch child, sends typed rows and table schemas to the parent for a combined listing/export with tenancy names. Returns `True` in a batch child (return from `main()`), or `False` for normal single-profile output. |
-| `resolve_export_paths(cmd, csv_default, xlsx_default)` | After `export_options=True`, applies script default filenames when `-csv`/`-excel` are used without a path. |
+| `resolve_export_paths(cmd, csv_default, xlsx_default)` | After `export_options=True`, applies script default filenames when `-csv`/`-excel` are used without a path, and adds a missing `.csv` / `.xlsx` extension. |
 | `write_excel_export_file(path, export_columns, rows, ...)` | Writes `.xlsx` via openpyxl; pass `int_columns` / `float_columns` so values like OCPUs and Days are numeric in Excel. |
+| `write_excel_export_sheets(path, sheets)` | Same, with several sheets in one workbook. |
 | `create_signer(config_profile, is_instance_principals, is_delegation_token, is_security_token=False, interactive=False, region="")` | Builds the OCI `config` dict and `signer` for the selected authentication method. For session auth it verifies the token has not expired and fills `config["user"]` from the token; with `interactive=True` it first calls `ensure_interactive_session`. Exits with a message on failure. |
 | `ensure_interactive_session(profile, region="")` | Guarantees a valid session token for `profile` using the OCI CLI: reuse → `oci session refresh` → `oci session authenticate` (browser). Refuses to overwrite non-session profiles. |
 | `session_profile_status(profile)` | Returns `("missing" / "not_session" / "expired" / "valid", expiry_datetime)` for a profile in `~/.oci/config`. |
@@ -189,11 +181,6 @@ To work across all subscribed regions, loop over `regions` and set `config["regi
 | `check_oci_version(min_version)` | Exits with an upgrade hint if the installed OCI SDK is older than `min_version`. |
 
 ### Tenancy and regions
-
-Inventory examples prefer [OCI Resource Search](https://docs.oracle.com/en-us/iaas/Content/Search/Concepts/queryoverview.htm)
-for discovery. Search indexing can lag behind changes; live get APIs provide the
-report details. Service lists remain for relationships such as attachments and IPs
-within a subnet, identity-domain users, Audit events, and unsupported resource types.
 
 | Function | Description |
 | --- | --- |
@@ -210,8 +197,16 @@ within a subnet, identity-domain users, Audit events, and unsupported resource t
 | `GetCompartments(identity, root_id, subtree=False)` | Low-level: lists the child compartments of `root_id` (all pages). `subtree=True` is only valid for the tenancy OCID. Retries on HTTP 429. |
 | `GetCompartmentFullPath(compartments, ocid)` | Resolves a compartment OCID to its full path using the list from `GetFullCompartments`. Returns `None` if not found. |
 | `FindCompartment(compartments, value)` | Finds a compartment by OCID, full path or name. Returns an `OCICompartments` or `None`. |
-| `search_region_resources(config, signer, region, resource_type, compartment_ids=None, retry_strategy=...)` | Returns paginated, deduplicated Search summaries in the selected scope. |
-| `search_resource_details(config, signer, region, resource_type, fetch_details, compartment_ids=None, retry_strategy=...)` | Discovers with Search, fetches live details sequentially, and returns `(resources, errors)`. |
+| `compartments_to_scan(compartments, selected_compartment_id)` | Returns the selected compartment and its descendants (the `-c` subtree), or all compartments when no ID is given. |
+
+### Resource Search
+
+Examples discover resources with [OCI Resource Search](https://docs.oracle.com/en-us/iaas/Content/Search/Concepts/queryoverview.htm) and then call service get APIs for live details. Search indexing can lag behind recent changes. Service list APIs are still used for relationships (volume attachments, IPs in a subnet), identity-domain users, Audit events and resource types Search does not cover.
+
+| Function | Description |
+| --- | --- |
+| `search_region_resources(config, signer, region, resource_type, compartment_ids=None, retry_strategy=...)` | Returns paginated, deduplicated Search summaries in the selected scope, skipping deleted/terminated resources. |
+| `search_resource_details(config, signer, region, resource_type, fetch_details, compartment_ids=None, retry_strategy=..., exclude_ids=None)` | Discovers with Search, fetches live details sequentially, and returns `(resources, errors)`. |
 
 ### Tags / owner (defined tags)
 
@@ -240,6 +235,27 @@ print(info["owner"], info["created_on"])
 | --- | --- |
 | `MyWriter(stdout, filename)` | Tee writer: install with `sys.stdout = MyWriter(sys.stdout, "log.txt")` so every `print()` also lands in the file. Call `.close()` at the end. |
 | `CurrentTimeString()` | Returns the current local time as `MM/DD/YY HH:MM:SS`, handy for log lines. |
+
+## Examples
+
+Complete, runnable scripts under `examples/`. Run them from the repository root, e.g. `python examples/compute/list_compute_instances.py -h`. Each script's docstring lists its options, output and minimum IAM permissions. All are read-only unless noted.
+
+| Script | What it does |
+| --- | --- |
+| `audit/list_post_audit_events.py` | Audit events with HTTP method POST in the last N hours (`-hours`) |
+| `blockvolume/list_unattached_volumes.py` | Boot and block volumes not attached to any instance (`-minage`) |
+| `compute/list_compute_instances.py` | Full instance inventory: shape, OS, licensing, storage, owner |
+| `compute/list_imds_v1_instances.py` | Instances that still allow IMDS v1; `-disable` switches them to v2 only (**changes instances**) |
+| `compute/list_windows_license_included.py` | Running Windows instances with OCI-provided licenses |
+| `compute/summarize_compute.py` | Totals per profile: instances, running instances, OCPUs and memory |
+| `IAM/list_last_logins.py` | Users with status and last login, from identity domains and legacy IAM |
+| `IAM/list_user_api_keys.py` | Users and their API signing keys with creation time |
+| `networking/list_all_vcn.py` | VCNs and their CIDRs |
+| `networking/list_load_balancer_tls_ciphers.py` | Load balancer listeners with TLS versions and cipher suites |
+| `networking/list_vcn_ip_addresses.py` | All IP addresses in use in one VCN (`-vcn`) |
+| `objectstorage/list_public_buckets.py` | Buckets that allow public access |
+| `ocvs/add_esxi_hosts.py` | Interactive: add ESXi hosts to an OCVS cluster (**creates resources**, OCI SDK 2.185.2+) |
+| `ocvs/list_esxi_host_billing.py` | OCVS ESXi host billing commitments and billing donors (OCI SDK 2.164.0+) |
 
 ## Security notes
 

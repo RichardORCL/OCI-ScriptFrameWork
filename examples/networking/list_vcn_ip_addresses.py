@@ -36,8 +36,8 @@ Minimum IAM (read only), for example:
     Allow group <group> to read instance-family in tenancy
 
 Usage (from repository root):
-    python examples/networking/list_vcn_ip_addresses.py -cp all -vcn my-vcn
     python examples/networking/list_vcn_ip_addresses.py -vcn ocid1.vcn.oc1.eu-frankfurt-1.aaaa...
+    python examples/networking/list_vcn_ip_addresses.py -cp all -vcn my-vcn
     python examples/networking/list_vcn_ip_addresses.py -vcn my-vcn
     python examples/networking/list_vcn_ip_addresses.py -vcn my-vcn -c /root/prod -rg eu-frankfurt-1
     python examples/networking/list_vcn_ip_addresses.py -vcn my-vcn -log vcn_ips.txt
@@ -82,6 +82,7 @@ from ocimodules.functions import (
     FindCompartment,
     resolve_export_paths,
     write_excel_export_sheets,
+    compartments_to_scan,
 )
 
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
@@ -901,34 +902,11 @@ def main():
             writer.close()
 
 
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c
-        for c in all_compartments
-        if _instance_in_compartment_subtree(
-            c.details.id, selected_compartment_id, all_compartments
-        )
-    ]
-
-
 def _truncate(text, max_len):
     text = str(text)
     if len(text) <= max_len:
         return text
     return text[: max_len - 3] + "..."
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
 
 
 if __name__ == "__main__":

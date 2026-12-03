@@ -24,12 +24,12 @@ Minimum IAM: inspect compartments in tenancy; read sddcs in the scanned scope
 region subscriptions used by the framework. Failed lookups are reported as gaps.
 
 Usage (from repository root):
-    python3 examples/ocvs/getbilling.py
-    python3 examples/ocvs/getbilling.py -cp MYPROFILE
-    python3 examples/ocvs/getbilling.py -cp all
-    python3 examples/ocvs/getbilling.py -rg eu-frankfurt-1 -c /root/prod
-    python3 examples/ocvs/getbilling.py -csv report -excel report
-    python3 examples/ocvs/getbilling.py -log ocvs_billing.txt
+    python examples/ocvs/list_esxi_host_billing.py
+    python examples/ocvs/list_esxi_host_billing.py -cp MYPROFILE
+    python examples/ocvs/list_esxi_host_billing.py -cp all
+    python examples/ocvs/list_esxi_host_billing.py -rg eu-frankfurt-1 -c /root/prod
+    python examples/ocvs/list_esxi_host_billing.py -csv report -excel report
+    python examples/ocvs/list_esxi_host_billing.py -log ocvs_billing.txt
 
 Excel export requires: pip install openpyxl
 """
@@ -48,6 +48,7 @@ from ocimodules.functions import (
     login, input_command_line, create_signer, check_oci_version, MyWriter,
     GetTenantName, SubscribedRegions, GetFullCompartments, FindCompartment,
     resolve_export_paths, submit_profile_report, write_excel_export_sheets,
+    compartments_to_scan,
 )
 
 import oci
@@ -88,24 +89,6 @@ THROTTLE_RETRY_STRATEGY = RetryStrategyBuilder(
 def paginate(operation, **kwargs):
     return oci.pagination.list_call_get_all_results(
         operation, retry_strategy=THROTTLE_RETRY_STRATEGY, **kwargs).data
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
-
-
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [c for c in all_compartments if _instance_in_compartment_subtree(
-        c.details.id, selected_compartment_id, all_compartments)]
 
 
 def utc_date(value):
@@ -268,7 +251,7 @@ def main():
         writer = MyWriter(sys.stdout, cmd.log_file)
         sys.stdout = writer
     try:
-        print("Script: getbilling.py  Version: {}".format(SCRIPT_VERSION))
+        print("Script: list_esxi_host_billing.py  Version: {}".format(SCRIPT_VERSION))
         config, signer = create_signer(
             cmd.config_profile, cmd.is_instance_principals, cmd.is_delegation_token, cmd.is_security_token,
             interactive=(cmd.interactive_profile != ""), region=cmd.region)

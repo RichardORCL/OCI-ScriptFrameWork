@@ -18,10 +18,10 @@ IAM: inspect/list SDDCs, clusters, supported shapes and software versions, BYOL 
       compartments and permission to use the selected compute capacity reservation.
 
 Usage (from repository root):
-    python examples/ocvs/addESXihosts.py
-    python examples/ocvs/addESXihosts.py -cp MYPROFILE -log add_esxi.txt
-    python examples/ocvs/addESXihosts.py -rg eu-frankfurt-1
-    python examples/ocvs/addESXihosts.py -c /root/prod
+    python examples/ocvs/add_esxi_hosts.py
+    python examples/ocvs/add_esxi_hosts.py -cp MYPROFILE -log add_esxi.txt
+    python examples/ocvs/add_esxi_hosts.py -rg eu-frankfurt-1
+    python examples/ocvs/add_esxi_hosts.py -c /root/prod
 """
 
 import os
@@ -44,6 +44,7 @@ from ocimodules.functions import (
     SubscribedRegions,
     GetFullCompartments,
     FindCompartment,
+    compartments_to_scan,
 )
 
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
@@ -84,23 +85,6 @@ def _paginate(list_func, **kwargs):
 
 def _compartment_path_by_id(compartments):
     return {c.details.id: c.fullpath for c in compartments}
-
-
-def _compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-
-    def in_subtree(compartment_id):
-        if compartment_id == selected_compartment_id:
-            return True
-        path_by_id = {c.details.id: c.fullpath for c in all_compartments}
-        selected_path = path_by_id.get(selected_compartment_id)
-        instance_path = path_by_id.get(compartment_id)
-        if not selected_path or not instance_path:
-            return compartment_id == selected_compartment_id
-        return instance_path == selected_path or instance_path.startswith(selected_path + "/")
-
-    return [c for c in all_compartments if in_subtree(c.details.id)]
 
 
 def discover_sddcs(config, signer, regions, compartment_paths, compartment_ids_filter=None):
@@ -478,7 +462,7 @@ def main():
         sys.stdout = writer
 
     try:
-        print("Script version: {}".format(SCRIPT_VERSION))
+        print("Script: add_esxi_hosts.py  Version: {}".format(SCRIPT_VERSION))
         print("Oracle Cloud VMware Solution — add ESXi hosts (interactive)")
         print()
 
@@ -504,7 +488,7 @@ def main():
             selected_compartment_id = match.details.id
             print("Compartment filter: {}".format(match.fullpath))
 
-        compartments = _compartments_to_scan(all_compartments, selected_compartment_id)
+        compartments = compartments_to_scan(all_compartments, selected_compartment_id)
         compartment_paths = _compartment_path_by_id(all_compartments)
         compartment_ids_filter = None
         if selected_compartment_id:

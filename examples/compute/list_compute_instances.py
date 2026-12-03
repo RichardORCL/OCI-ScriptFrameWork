@@ -18,8 +18,8 @@ IAM: read access to compute instances, volume attachments, block/boot volumes, a
 in compartments scanned.
 
 Usage (from repository root):
-    python examples/compute/list_compute_instances.py -cp all                 # unique tenancy + user profiles
     python examples/compute/list_compute_instances.py
+    python examples/compute/list_compute_instances.py -cp all
     python examples/compute/list_compute_instances.py -rg eu-frankfurt-1
     python examples/compute/list_compute_instances.py -c /root/prod -log instances.txt
     python examples/compute/list_compute_instances.py -csv report
@@ -58,6 +58,7 @@ from ocimodules.functions import (
     get_owner,
     resolve_export_paths,
     write_excel_export_file,
+    compartments_to_scan,
 )
 
 EXCEL_INT_COLUMNS = frozenset({
@@ -521,18 +522,6 @@ def scan_region(
     return region, rows, errors
 
 
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c
-        for c in all_compartments
-        if _instance_in_compartment_subtree(
-            c.details.id, selected_compartment_id, all_compartments
-        )
-    ]
-
-
 def _sorted_rows(all_rows):
     return sorted(
         all_rows,
@@ -746,17 +735,6 @@ def _truncate(text, max_len):
     if len(text) <= max_len:
         return text
     return text[: max_len - 3] + "..."
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
 
 
 if __name__ == "__main__":

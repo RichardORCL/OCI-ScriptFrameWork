@@ -500,7 +500,14 @@ def _add_export_arguments(parser):
 ##########################################################################
 # input_command_line
 ##########################################################################
-def input_command_line(help=False, export_options=False, min_age_option=False, disable_imds_v1_option=False, vcn_option=False, multi_profile_option=False):
+def input_command_line(help=False, export_options=False, min_age_option=False, disable_imds_v1_option=False, vcn_option=False, multi_profile_option=False,
+                       extra_arguments=None):
+    """Parse the standard framework CLI and return an argparse.Namespace.
+
+    The *_option flags enable optional arguments shared by several scripts.
+    extra_arguments(parser) can register script-specific arguments so they
+    appear in -h. With multi_profile_option, -cp all runs the batch and exits.
+    """
     parser = argparse.ArgumentParser(formatter_class=lambda prog: argparse.HelpFormatter(prog, max_help_position=80, width=130))
     profile_help = 'Config Profile inside the config file'
     if multi_profile_option:
@@ -544,6 +551,8 @@ def input_command_line(help=False, export_options=False, min_age_option=False, d
             metavar="VCN",
             help="Select VCN (OCID or display name; use -c / -rg to narrow a name search)",
         )
+    if extra_arguments is not None:
+        extra_arguments(parser)
     cmd = parser.parse_args()
 
     if cmd.config_profile.lower() == "all":
@@ -1060,6 +1069,19 @@ def FindCompartment(compartments, value):
         if compartment.details.name == value:
             return compartment
     return None
+
+
+def compartments_to_scan(compartments, selected_compartment_id):
+    """Return the -c subtree (selected compartment and descendants), or all compartments."""
+    if not selected_compartment_id:
+        return compartments
+    path_by_id = {c.details.id: c.fullpath for c in compartments}
+    selected_path = path_by_id.get(selected_compartment_id)
+    return [
+        c for c in compartments
+        if c.details.id == selected_compartment_id
+        or (selected_path and (c.fullpath == selected_path or c.fullpath.startswith(selected_path + "/")))
+    ]
 
 
 ##########################################################################

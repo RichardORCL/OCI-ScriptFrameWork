@@ -1,10 +1,6 @@
 """
 List OCI Load Balancer (LBaaS) load balancers and TLS cipher configuration per listener.
 
-Discovery uses paginated OCI Resource Search, followed by service get APIs for
-live details. Search indexing can lag behind resource changes. Service list APIs
-remain for relationships or data not covered by resource discovery.
-
 Uses Resource Search for discovery and get_load_balancer for listeners/cipher suites.
 Minimum IAM: inspect compartments and read load-balancers in the scanned scope.
 Network Load Balancers are not included; they do not expose the same SSL cipher suite model.
@@ -19,8 +15,8 @@ One thread per region; progress updates per completed compartment
 (compartments x regions = 100%).
 
 Usage (from repository root):
-    python examples/networking/list_load_balancer_tls_ciphers.py -cp all                 # unique tenancy + user profiles
     python examples/networking/list_load_balancer_tls_ciphers.py
+    python examples/networking/list_load_balancer_tls_ciphers.py -cp all
     python examples/networking/list_load_balancer_tls_ciphers.py -rg eu-frankfurt-1
     python examples/networking/list_load_balancer_tls_ciphers.py -c /root/prod -log lb_tls.txt
     python examples/networking/list_load_balancer_tls_ciphers.py -csv report
@@ -59,6 +55,7 @@ from ocimodules.functions import (
     get_owner,
     resolve_export_paths,
     write_excel_export_file,
+    compartments_to_scan,
 )
 
 EXCEL_INT_COLUMNS = frozenset({"port"})
@@ -272,18 +269,6 @@ def scan_region(config, signer, region, compartments_to_check, config_profile, p
     return region, rows, [(paths.get(scope, scope), message) for scope, message in errors]
 
 
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [
-        c
-        for c in all_compartments
-        if _instance_in_compartment_subtree(
-            c.details.id, selected_compartment_id, all_compartments
-        )
-    ]
-
-
 def _sorted_rows(all_rows):
     return sorted(
         all_rows,
@@ -476,17 +461,6 @@ def _truncate(text, max_len):
     if len(text) <= max_len:
         return text
     return text[: max_len - 3] + "..."
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
 
 
 if __name__ == "__main__":

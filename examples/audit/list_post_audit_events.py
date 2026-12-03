@@ -10,8 +10,8 @@ Default time window: rolling last 24 hours (UTC). Override with -hours N.
 IAM: read audit-events in the compartment(s) queried (tenancy root for full tenancy view).
 
 Usage (from repository root):
-    python examples/audit/list_post_audit_events.py -cp all                 # unique tenancy + user profiles
     python examples/audit/list_post_audit_events.py
+    python examples/audit/list_post_audit_events.py -cp all
     python examples/audit/list_post_audit_events.py -rg eu-frankfurt-1
     python examples/audit/list_post_audit_events.py -hours 48
     python examples/audit/list_post_audit_events.py -c /root/prod -log post_audit.txt
@@ -21,6 +21,7 @@ Usage (from repository root):
 Excel export requires: pip install openpyxl
 """
 
+import argparse
 import csv
 import os
 import sys
@@ -270,32 +271,31 @@ def write_excel_export(path, rows):
     )
 
 
+def _positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _add_hours_argument(parser):
+    parser.add_argument(
+        "-hours",
+        "--hours",
+        type=_positive_int,
+        default=DEFAULT_HOURS,
+        dest="audit_hours",
+        metavar="N",
+        help="Look back N hours (default: {})".format(DEFAULT_HOURS),
+    )
+
+
 def parse_cmd():
-    hours = DEFAULT_HOURS
-    argv = sys.argv[1:]
-    filtered = []
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg in ("-hours", "--hours"):
-            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
-                print("ERROR: -hours requires a positive integer (e.g. -hours 24)")
-                sys.exit(1)
-            try:
-                hours = int(argv[i + 1])
-                if hours <= 0:
-                    raise ValueError
-            except ValueError:
-                print("ERROR: -hours must be a positive integer")
-                sys.exit(1)
-            i += 2
-            continue
-        filtered.append(arg)
-        i += 1
-    sys.argv = [sys.argv[0]] + filtered
-    cmd = input_command_line(export_options=True, multi_profile_option=True)
+    cmd = input_command_line(export_options=True, multi_profile_option=True, extra_arguments=_add_hours_argument)
     resolve_export_paths(cmd, DEFAULT_CSV_EXPORT, DEFAULT_XLSX_EXPORT)
-    cmd.audit_hours = hours
     return cmd
 
 

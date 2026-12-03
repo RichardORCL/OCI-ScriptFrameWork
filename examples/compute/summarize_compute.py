@@ -46,6 +46,7 @@ from ocimodules.functions import (
     login, input_command_line, create_signer, check_oci_version, MyWriter,
     GetTenantName, SubscribedRegions, GetFullCompartments, FindCompartment,
     submit_profile_report,
+    compartments_to_scan,
 )
 
 oci.circuit_breaker.GLOBAL_CIRCUIT_BREAKER_STRATEGY = oci.circuit_breaker.NoCircuitBreakerStrategy()
@@ -59,24 +60,6 @@ SUMMARY_COLUMNS = [
     ("ocpus", "Running OCPUs"), ("ram", "Running RAM (GB)"),
     ("missing", "Missing shape"), ("errors", "Scan errors"), ("status", "Status"),
 ]
-
-
-def _instance_in_compartment_subtree(instance_compartment_id, selected_compartment_id, compartments):
-    if instance_compartment_id == selected_compartment_id:
-        return True
-    path_by_id = {c.details.id: c.fullpath for c in compartments}
-    selected_path = path_by_id.get(selected_compartment_id)
-    instance_path = path_by_id.get(instance_compartment_id)
-    if not selected_path or not instance_path:
-        return instance_compartment_id == selected_compartment_id
-    return instance_path == selected_path or instance_path.startswith(selected_path + "/")
-
-
-def compartments_to_scan(all_compartments, selected_compartment_id):
-    if not selected_compartment_id:
-        return all_compartments
-    return [c for c in all_compartments if _instance_in_compartment_subtree(
-        c.details.id, selected_compartment_id, all_compartments)]
 
 
 def empty_totals():
