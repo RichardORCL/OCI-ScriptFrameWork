@@ -94,6 +94,10 @@ Run the script on an OCI compute instance that belongs to a dynamic group with t
 
 Open [OCI Cloud Shell](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/cloudshellintro.htm) and run the script. Cloud Shell is detected automatically via the `OCI_CLI_CLOUD_SHELL` environment variable; `-dt` forces this mode.
 
+For reports with an Owner column, set the tag-mapping environment variables shown
+in [Tags / owner](#tags--owner-defined-tags). These work independently of Cloud
+Shell's managed authentication configuration.
+
 ## Usage
 
 ```bash
@@ -212,7 +216,7 @@ Examples discover resources with [OCI Resource Search](https://docs.oracle.com/e
 
 | Function | Description |
 | --- | --- |
-| `get_owner(defined_tags, config=None, config_profile=None)` | Reads **owner** and **created_on** from a resource's `defined_tags`, using namespace/key names from the OCI config profile: `owner_namespace`, `owner_name`, `owner_created`. Returns `{'owner': ..., 'created_on': ...}`. Prints a **one-time warning** if those keys are missing from the config file. |
+| `get_owner(defined_tags, config=None, config_profile=None)` | Reads **owner** and **created_on** from a resource's `defined_tags`. Resolves namespace/key names from the supplied config, then selected config-file profile, then environment variables. Returns `{'owner': ..., 'created_on': ...}` and warns once if no complete mapping is available. |
 
 Optional entries in `~/.oci/config` (same profile as `-cp`). The values below are **examples only**—set `owner_namespace`, `owner_name`, and `owner_created` to match the defined-tag namespace and tag keys used for mandatory tags (or your owner metadata) in **your** tenancy:
 
@@ -221,6 +225,28 @@ owner_namespace=Mandatory_Tags
 owner_name=Owner
 owner_created=CreatedOn
 ```
+
+For **Cloud Shell**, Instance Principals, or a setup without a custom config
+profile, supply the mapping through environment variables instead:
+
+```bash
+export OCI_OWNER_NAMESPACE="Mandatory_Tags"
+export OCI_OWNER_NAME="Owner"
+export OCI_OWNER_CREATED="CreatedOn"
+
+python examples/compute/list_compute_instances.py
+```
+
+Replace the example names with your tenancy's actual namespace and tag keys.
+Add the three `export` lines to your Cloud Shell `~/.bashrc` to load them in future
+shell sessions. There is no need to edit the managed Cloud Shell authentication
+file or create an API key for this setting.
+
+A complete profile mapping takes precedence over the environment. Each source
+must provide all three values; partial mappings from different sources are not
+combined. With `-cp all`, the environment supplies defaults only for profiles
+without their own complete mapping. The settings select existing defined tags;
+they do not create or change tags on resources.
 
 Example:
 

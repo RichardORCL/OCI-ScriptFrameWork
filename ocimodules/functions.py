@@ -966,40 +966,34 @@ def GetCompartmentFullPath(compartments, ocid):
 def _owner_tag_keys_from_config_dict(config):
     if not config:
         return None
-    namespace = config.get("owner_namespace")
-    owner_key = config.get("owner_name")
-    created_key = config.get("owner_created")
-    if namespace and owner_key and created_key:
-        return {
-            "owner_namespace": str(namespace).strip(),
-            "owner_name": str(owner_key).strip(),
-            "owner_created": str(created_key).strip(),
-        }
-    return None
+    keys = ("owner_namespace", "owner_name", "owner_created")
+    mapping = {key: str(config.get(key) or "").strip() for key in keys}
+    return mapping if all(mapping.values()) else None
+
+
+def _owner_tag_keys_from_environment():
+    """Optional defaults for Cloud Shell/principals without a custom OCI profile."""
+    return _owner_tag_keys_from_config_dict({
+        "owner_namespace": os.environ.get("OCI_OWNER_NAMESPACE"),
+        "owner_name": os.environ.get("OCI_OWNER_NAME"),
+        "owner_created": os.environ.get("OCI_OWNER_CREATED"),
+    })
 
 
 def _owner_tag_keys_from_config_file(config_profile=None):
-    config_path = os.path.expanduser(oci.config.DEFAULT_LOCATION)
+    config_path = _config_file_path()
     profile = config_profile or oci.config.DEFAULT_PROFILE
     if not os.path.isfile(config_path):
         return None
 
-    parser = configparser.ConfigParser()
-    parser.read(config_path, encoding="utf-8")
-    if not parser.has_section(profile):
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(config_path, encoding="utf-8")
+    except (OSError, configparser.Error):
         return None
-
-    section = parser[profile]
-    namespace = section.get("owner_namespace")
-    owner_key = section.get("owner_name")
-    created_key = section.get("owner_created")
-    if namespace and owner_key and created_key:
-        return {
-            "owner_namespace": namespace.strip(),
-            "owner_name": owner_key.strip(),
-            "owner_created": created_key.strip(),
-        }
-    return None
+    if profile not in parser:
+        return None
+    return _owner_tag_keys_from_config_dict(parser[profile])
 
 
 def _warn_owner_tag_config_missing():
@@ -1007,23 +1001,27 @@ def _warn_owner_tag_config_missing():
     if _get_owner_config_warning_shown:
         return
     _get_owner_config_warning_shown = True
-    print("WARNING: get_owner: owner tag mapping is not configured in the OCI config file ({}).".format(
-        os.path.expanduser(oci.config.DEFAULT_LOCATION)
-    ))
-    print("Add to your profile, for example:")
-    print("  owner_namespace=Mandatory_Tags")
-    print("  owner_name=Owner")
-    print("  owner_created=CreatedOn")
+    print("WARNING: get_owner: owner tag mapping is not configured; owner metadata is unavailable.")
+    print("Set all three environment variables (example names; use your tenancy's actual tags):")
+    print('  export OCI_OWNER_NAMESPACE="Mandatory_Tags"')
+    print('  export OCI_OWNER_NAME="Owner"')
+    print('  export OCI_OWNER_CREATED="CreatedOn"')
+    print("Or set owner_namespace, owner_name and owner_created in your OCI config profile.")
 
 
 def get_owner(defined_tags, config=None, config_profile=None):
     """
     Read owner and created-on values from predefined (defined) tags on a resource.
 
-    Tag key names and namespace are taken from the active OCI config profile:
+    Tag key names and namespace are resolved from the supplied config dict, then
+    the selected OCI config profile, then the environment. The environment is a
+    fallback for Cloud Shell and principals; per-profile mappings take priority.
+    Each source must provide all three values (sources are not mixed):
       owner_namespace  - defined-tags namespace (e.g. Mandatory_Tags)
       owner_name       - tag key for owner (e.g. Owner)
       owner_created    - tag key for created date (e.g. CreatedOn)
+
+    Environment equivalents: OCI_OWNER_NAMESPACE, OCI_OWNER_NAME, OCI_OWNER_CREATED.
 
     Parameters
     ----------
@@ -1042,6 +1040,8 @@ def get_owner(defined_tags, config=None, config_profile=None):
     mapping = _owner_tag_keys_from_config_dict(config)
     if mapping is None:
         mapping = _owner_tag_keys_from_config_file(config_profile)
+    if mapping is None:
+        mapping = _owner_tag_keys_from_environment()
 
     if mapping is None:
         _warn_owner_tag_config_missing()

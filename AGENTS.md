@@ -111,7 +111,13 @@ info = get_owner(resource.defined_tags, config=config, config_profile=cmd.config
 owner = info.get("owner") or "-"
 ```
 
-Tag namespace and keys come from the user's `~/.oci/config` profile (`owner_namespace`, `owner_name`, `owner_created`). Do not hardcode tag namespaces.
+Tag namespace and keys come from the supplied config or selected OCI profile
+(`owner_namespace`, `owner_name`, `owner_created`). Cloud Shell and principal
+authentication can use environment fallbacks: `OCI_OWNER_NAMESPACE`,
+`OCI_OWNER_NAME`, `OCI_OWNER_CREATED`. Complete profile mappings take precedence;
+each source must provide all three values. Keep using `get_owner()` rather than
+adding script-specific tag lookup or editing Cloud Shell's managed auth config.
+Do not hardcode tag namespaces.
 
 ## Exports
 
